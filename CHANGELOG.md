@@ -6,6 +6,22 @@
 
 （暂无）
 
+## [0.7.6] - 2026-12-15
+
+### 兼容性
+
+- **声明跟上 DSH 0.3.0-rc.2**：`engines.dsh` 从 `>=0.2.1-rc.3 <0.3.0-0` 放宽为 `>=0.2.1-rc.3 <0.4.0-0`（保留上界，不接 0.4.x），并在 `dsh.compatibility.dshReleases` 登记 `0.3.0-rc.2: compatible`。本版仅改兼容声明与文档，运行时逻辑未变。
+- **升级指南核对**：0.2.2-rc.5 → 0.3.0-rc.2 的官方升级指南条目中，没有触及本插件所用 surface 的破坏性变更；Host 侧用到的 `connection.fetch.register`、`sessionController.list`、`sessionPersistence.list`、`sessionQuery.readTitleSnapshots`、`workspaceController.follow`、`workspaceRegistry.list`、`agents.get`，以及 Client 侧 `slots.inject/register` 的 `main`（keyed）与 `sidebar.panellist`（list）插槽，在 0.3.0-rc.2 中契约不变。
+- **验证**：`node --check` 三个入口通过；`test/host.test.mjs` 38 项通过（Node v24.22.3）。测试使用模拟宿主，0.3.0-rc.2 真宿主上的加载与界面行为需重启后验证。
+
+### 制品
+
+- 文件：`release/v0.7.6/dsh-sessions-library-0.7.6.tgz`
+- 大小：134,612 字节
+- SHA-256：`85d64bd5e3f45b68c38a031e4eab4d0e0372be975bd674810fd7272d06a7680c`
+- 打包命令：`npm pack`（产物含 `index.js`、`client.js`、`cordis.patch.yml`、`package.json`、`README.md`、`LICENSE`、`icon.svg`、`locale/en.json`、`locale/zh.json`）
+- 校验方式：`Get-FileHash -Algorithm SHA256 release/v0.7.6/dsh-sessions-library-0.7.6.tgz`（或 `sha256sum`），应与 `release/v0.7.6/SHA256SUMS` 一致。
+
 ## [0.7.5] - 2026-11-25
 
 ### 修复
