@@ -88,7 +88,7 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 | 路径 | 内容 | 说明 |
 | --- | --- | --- |
 | `sessions/` | 会话本体（DSH 管理） | 插件只读浏览；删除即移出该目录 |
-| `attachments/v1/` | 会话附件对象：`objects/<哈希前两位>/<哈希>`（图片）、`file-objects/<哈希前两位>/<哈希>`（通用文件的规范对象）与 `files/<哈希前两位>/<哈希>/<原文件名>`（带文件名的别名，通常是指向规范对象的硬链接） | DSH 的附件库，内容寻址（相同字节只存一份）；插件导出时读取被引用的对象、导入时补写，**导入导出会带上它们** |
+| `attachments/v1/` | 会话附件对象：`objects/<哈希前两位>/<哈希>`（图片）、`file-objects/<哈希前两位>/<哈希>`（通用文件的规范对象）与 `files/<哈希前两位>/<哈希>/<原文件名>`（带文件名的别名，通常是指向规范对象的硬链接） | DSH 的附件库，内容寻址（相同字节只存一份）；插件导出时读取被引用的对象（通用文件按 `attachments/v1/files/.../<原文件名>` 的包内路径携带），导入时补写并在需要时重建别名；**被引用附件的字节会随包携带** |
 | `sessions-trash/<时间戳>-<会话id>/` | 回收站条目（`session/` + `manifest.json`） | 页面恢复或永久删除 |
 | `sessions-library/exports/*.zip` | 导出的会话包 | 可自行备份/清理 |
 | `sessions-library/operations.log` | 操作日志（JSONL，512 KB 上限，保留最近 1000 条） | 页面可删除所选或清空 |
@@ -96,7 +96,7 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 | `sessions-library/audit.log` | 永久删除审计（只追加） | 排查用 |
 | `cache/sessions-library/debug.log` | 调试日志，每次启动重置 | 反馈问题时附上 |
 | `cache/sessions-library/last-snapshot.json` | 最近一次快照 | 排查用 |
-| `cache/sessions-library/attachment-index.json` | 附件引用索引缓存（可重建） | 每个会话日志的签名到引用摘要集合；供永久删除与孤立附件清理判断引用，缺失或损坏后下次操作自动重建 |
+| `cache/sessions-library/attachment-index.json` | 附件引用索引缓存（可重建） | 每个完整扫描的会话日志的签名到引用摘要集合；供永久删除与孤立附件清理判断引用，缺失或损坏后下次操作自动重建 |
 
 ## 卸载
 
