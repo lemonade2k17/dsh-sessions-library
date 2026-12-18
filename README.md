@@ -57,7 +57,7 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 - profile 的 `package.json` 写成 `"dsh-sessions-library": "file:D:/packages/dsh-sessions-library-0.5.0.tgz"`，然后在该 profile 目录执行 `pnpm install`；
 - 若已发布到 npm 或私有源，直接按插件名安装。
 
-各基线的现成包在 `release/v<版本>/`（含 `SHA256SUMS`）：当前最新为 `release/v0.7.6/dsh-sessions-library-0.7.6.tgz`。
+各基线的现成包在 `release/v<版本>/`（含 `SHA256SUMS`）：当前最新为 `release/v0.7.7/dsh-sessions-library-0.7.7.tgz`。
 
 ### 安装完成后的自检
 
@@ -124,7 +124,6 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 | 导出包很大 / 超过上限 | 工作区文件单工作区上限 200 MB、5000 个文件，整包 512 MB。插件不再自动排除 `node_modules`、`.git` 等目录，导出前请用目录浏览器把不需要的目录勾掉 |
 | 导入后工作区文件没出现 | 映射选了「未分组」时文件不会落盘（会话仍会导入）。预览阶段会在该行下方橙字提示；重新导入同一个包并选择目标工作区即可补写文件，会话会因已存在而跳过 |
 | 打开中的会话删不掉 | 打开中的会话占用会话文件，只能等 Host 重启；回收站会把它排进「重启后删除」队列。插件**不能**代为重启 DSH（外壳会把 Host 退出判定为崩溃），请从托盘退出后重新打开 |
-| 回收站为空时点「清理孤立附件」没有显示结果 | 0.7.6 的已知缺陷：清理结果面板只在回收站有条目时渲染；回收站为空（或搜索无结果）时预检已执行，但面板与「确认清理」按钮不出现。待下一版修复 |
 
 ## 开发
 
@@ -134,12 +133,12 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 | `client.js` | Client 半：`window.__ModuleLoader__.load` 注册 `sidebar.panellist` 与 `main` 两个界面 |
 | `cordis.patch.yml` | Bundle patch：把本包主入口注册为 Host 插件，`package.json` 的 `dsh.client` 负责加载浏览器半 |
 | `locale/*.json` | 侧边栏条目的多语言标题 |
-| `docs/design.md` | 设计文档（v0.7.6，与当前实现同步） |
+| `docs/design.md` | 设计文档（v0.7.7，与当前实现同步） |
 | `release/v<版本>/` | 各基线的离线包（`.tgz`）与 `SHA256SUMS` |
 
 - 改 Host：必须重启 DSH；改 Client：浏览器强刷（Ctrl+F5）即可。
 - 静态检查：`npm run check`（对 `index.js`、`client.js` 与测试文件做语法检查）。
-- 回归测试：`npm test` 运行 `test/host.test.mjs`（38 项，使用临时 `DSH_HOME`，不触碰真实 `~/.dsh`）；覆盖 Host 逻辑，不含界面自动化。
+- 回归测试：`npm test` 运行 `test/host.test.mjs`（48 项，使用临时 `DSH_HOME`，不触碰真实 `~/.dsh`）；覆盖 Host 逻辑，不含界面自动化。
 - 反馈问题时请附 `~/.dsh/cache/sessions-library/debug.log`。
 
 ## 许可

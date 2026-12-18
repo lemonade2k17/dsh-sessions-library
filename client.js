@@ -1652,7 +1652,8 @@ window.__ModuleLoader__.load({
         function closeTrash() {
           setView('library')
           setTrashNotice(null)
-          setTrashSelected({})          // Time spent in the bin may have changed the library (restores and
+          setTrashSelected({})
+          // Time spent in the bin may have changed the library (restores and
           // purges), so pull a fresh snapshot when the library comes back.
           setReloadToken((token) => token + 1)
         }
@@ -3258,23 +3259,86 @@ window.__ModuleLoader__.load({
           )
         }
 
+        /**
+         * Render the orphan-attachment report (notes, counts and confirmation).
+         *
+         * Kept separate from the bin list so the panel is reachable when the bin
+         * is empty or a search matches nothing — the exact moment an orphan
+         * cleanup is most likely to be needed.
+         *
+         * @returns {Array<object>} notes and controls, empty when there is nothing to show.
+         */
+        function renderOrphanSection() {
+          const nodes = []
+          if (orphanError !== null) {
+            nodes.push(h('div', { className: 'sl-note', 'data-tone': 'warn', key: 'orphan-error' }, `孤立附件统计失败：${orphanError}`))
+          }
+          if (orphanNotice !== null) {
+            nodes.push(h('div', { className: 'sl-note', 'data-tone': 'info', key: 'orphan-notice' }, orphanNotice))
+          }
+          if (orphanReport !== null && orphanReport.indexIncomplete === true) {
+            nodes.push(h(
+              'div',
+              { className: 'sl-note', 'data-tone': 'caution', key: 'orphan-incomplete' },
+              '附件索引不完整（有会话日志无法完整读取），为避免误删，本次不能清理孤立附件；修复或删除损坏的会话后再试。',
+            ))
+          }
+          if (orphanReport !== null && orphanReport.indexIncomplete !== true) {
+            nodes.push(h(
+              'div',
+              { className: 'sl-note', 'data-tone': 'info', key: 'orphan-report', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+              h(
+                'span',
+                null,
+                Number(orphanReport.orphanCount) > 0
+                  ? `发现 ${orphanReport.orphanCount} 个无引用附件（${(Number(orphanReport.orphanBytes) / 1048576).toFixed(2)} MB），`
+                    + `其中 ${Number(orphanReport.verifiedCount) || 0} 个已通过校验，可清理`
+                    + `${Number(orphanReport.unverifiedCount) > 0 ? `；${orphanReport.unverifiedCount} 个未通过校验，将保留` : ''}`
+                    + `${Number(orphanReport.deferredCount) > 0 ? `；${orphanReport.deferredCount} 个本次未校验，清理后会自动校验下一批` : ''}。`
+                  : '没有发现无引用附件。',
+              ),
+              Number(orphanReport.verifiedCount) > 0
+                ? h(
+                    'button',
+                    {
+                      className: 'sl-btn',
+                      disabled: orphanBusy,
+                      style: { opacity: orphanBusy ? 0.55 : 1 },
+                      onClick: runOrphanCleanup,
+                    },
+                    orphanBusy ? '清理中…' : '确认清理',
+                  )
+                : null,
+              h('button', { className: 'sl-btn', onClick: openOrphanReport, disabled: orphanBusy }, '关闭'),
+            ))
+          }
+          return nodes
+        }
+
         function renderTrash() {
+          const orphanSection = renderOrphanSection()
+          // Empty bin / empty search results used to return before the orphan
+          // panel, which made 「清理孤立附件」 unreachable exactly when the bin is
+          // empty. Wrap every state so the report and its confirmation show up.
+          const withOrphanSection = (content) => (orphanSection.length === 0
+            ? content
+            : h('div', { className: 'sl-trash-panel' }, ...orphanSection, content))
           if (trashPhase === 'loading' || trashPhase === 'idle') {
-            return renderPlaceholder('正在读取回收站…', null)
+            return withOrphanSection(renderPlaceholder('正在读取回收站…', null))
           }
           if (trashPhase === 'error') {
-            return h(
+            return withOrphanSection(h(
               'div',
               { style: placeholderStyle },
               h('div', { style: { marginBottom: 10 } }, `读取回收站失败：${trashError}`),
               h('button', { className: 'sl-btn', style: actionButtonStyle, onClick: refreshTrash }, '重试'),
-            )
+            ))
           }
           if (trash.length === 0) {
-            return renderPlaceholder('回收站是空的', '删除的会话会先放在这里，可恢复或永久删除')
+            return withOrphanSection(renderPlaceholder('回收站是空的', '删除的会话会先放在这里，可恢复或永久删除'))
           }
           if (trashFamilies.length === 0) {
-            return renderPlaceholder('没有匹配的回收站条目', '换个搜索词，或清空筛选后再看')
+            return withOrphanSection(renderPlaceholder('没有匹配的回收站条目', '换个搜索词，或清空筛选后再看'))
           }
 
           return h(
@@ -3282,44 +3346,7 @@ window.__ModuleLoader__.load({
             { className: 'sl-trash-panel' },
             trashError !== null ? h('div', { className: 'sl-note', 'data-tone': 'warn' }, trashError) : null,
             trashNotice !== null ? h('div', { className: 'sl-note', 'data-tone': 'info' }, trashNotice) : null,
-            orphanError !== null ? h('div', { className: 'sl-note', 'data-tone': 'warn' }, `孤立附件统计失败：${orphanError}`) : null,
-            orphanNotice !== null ? h('div', { className: 'sl-note', 'data-tone': 'info' }, orphanNotice) : null,
-            orphanReport !== null && orphanReport.indexIncomplete === true
-              ? h(
-                  'div',
-                  { className: 'sl-note', 'data-tone': 'caution' },
-                  '附件索引不完整（有会话日志无法完整读取），为避免误删，本次不能清理孤立附件；修复或删除损坏的会话后再试。',
-                )
-              : null,
-            orphanReport !== null && orphanReport.indexIncomplete !== true
-              ? h(
-                  'div',
-                  { className: 'sl-note', 'data-tone': 'info', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-                  h(
-                    'span',
-                    null,
-                    Number(orphanReport.orphanCount) > 0
-                      ? `发现 ${orphanReport.orphanCount} 个无引用附件（${(Number(orphanReport.orphanBytes) / 1048576).toFixed(2)} MB），`
-                        + `其中 ${Number(orphanReport.verifiedCount) || 0} 个已通过校验，可清理`
-                        + `${Number(orphanReport.unverifiedCount) > 0 ? `；${orphanReport.unverifiedCount} 个未通过校验，将保留` : ''}`
-                        + `${Number(orphanReport.deferredCount) > 0 ? `；${orphanReport.deferredCount} 个本次未校验，清理后会自动校验下一批` : ''}。`
-                      : '没有发现无引用附件。',
-                  ),
-                  Number(orphanReport.verifiedCount) > 0
-                    ? h(
-                        'button',
-                        {
-                          className: 'sl-btn',
-                          disabled: orphanBusy,
-                          style: { opacity: orphanBusy ? 0.55 : 1 },
-                          onClick: runOrphanCleanup,
-                        },
-                        orphanBusy ? '清理中…' : '确认清理',
-                      )
-                    : null,
-                  h('button', { className: 'sl-btn', onClick: openOrphanReport, disabled: orphanBusy }, '关闭'),
-                )
-              : null,
+            ...orphanSection,
             trashGroups.map((bucket) => {
               // A search forces groups open: results must be visible the moment
               // the query matches, while the manual expansion state is kept for

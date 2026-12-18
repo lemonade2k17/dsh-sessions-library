@@ -1,8 +1,8 @@
 /**
  * Host half of the sessions-library bundle.
  *
- * Serves one snapshot route used by the Client page:
- *   POST /api/sessions-library/snapshot
+ * Serves the Client page through POST /api/sessions-library/* routes
+ * (snapshot, trash, logs, export/import, orphan cleanup).
  *
  * Data sources (official services; the plugin never re-scans the storage root
  * by hand):
@@ -751,25 +751,35 @@ async function readTitles(ctx, sessionIds, signal, requestId) {
 }
 
 /**
- * Read the deferred-deletion registry (sessions deleted while still loaded).
+ * Read the deferred-deletion registry together with its integrity state.
  *
- * @returns {Record<string, object>} session id to its pending record.
+ * A missing file is a valid empty queue. An unreadable file, invalid JSON or a
+ * missing `items` object is reported as not ok: callers must not treat such a
+ * queue as empty, because writing a merge on top of it would drop records that
+ * could not be read.
+ *
+ * @returns {{ items: Record<string, object>, ok: boolean, error?: string }} queue state.
  */
-function readPendingTrash() {
+function readPendingTrashState() {
   let raw = null
   try {
     raw = readFileSync(PENDING_TRASH_FILE, 'utf8')
-  } catch {
-    // No queue file means nothing is pending; that is the normal empty state.
-    return {}
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      // No queue file means nothing is pending; that is the normal empty state.
+      return { items: {}, ok: true }
+    }
+    trace('queue', 'read-fail', describeError(error))
+    return { items: {}, ok: false, error: describeError(error) }
   }
   try {
     const parsed = JSON.parse(raw)
-    if (parsed && typeof parsed === 'object' && parsed.items && typeof parsed.items === 'object') {
-      return parsed.items
+    if (parsed && typeof parsed === 'object' && parsed.items && typeof parsed.items === 'object'
+      && !Array.isArray(parsed.items)) {
+      return { items: parsed.items, ok: true }
     }
     trace('queue', 'read-shape', 'items field missing')
-    return {}
+    return { items: {}, ok: false, error: 'queue-shape' }
   } catch {
     // A corrupt queue read as "nothing pending" would silently cancel a
     // queued deletion, so keep the bytes next to it for diagnosis.
@@ -780,26 +790,43 @@ function readPendingTrash() {
     } catch {
       trace('queue', 'read-corrupt', 'backup failed')
     }
-    return {}
+    return { items: {}, ok: false, error: 'queue-corrupt' }
   }
+}
+
+/**
+ * Read the deferred-deletion registry (sessions deleted while still loaded).
+ *
+ * @returns {Record<string, object>} session id to its pending record; empty when the queue is missing, unreadable or corrupt.
+ */
+function readPendingTrash() {
+  return readPendingTrashState().items
 }
 
 /**
  * Persist the deferred-deletion registry.
  *
  * @param {Record<string, object>} items session id to its pending record.
+ * @returns {boolean} whether the queue was persisted.
  */
 function writePendingTrash(items) {
+  // A per-write temporary name means two Host instances cannot rename each
+  // other's partially written file over the queue.
+  const temporary = `${PENDING_TRASH_FILE}.tmp-${process.pid}-${Date.now()}`
   try {
     mkdirSync(dirname(PENDING_TRASH_FILE), { recursive: true })
     // The queue decides whether a session is hidden and what the next start
     // does with it, so it is written atomically: a truncated file would read
     // back as "nothing pending" and resurrect a deleted session in the list.
-    const temporary = `${PENDING_TRASH_FILE}.tmp`
     writeFileSync(temporary, JSON.stringify({ items }, null, 2))
     renameSync(temporary, PENDING_TRASH_FILE)
     return true
   } catch (error) {
+    try {
+      rmSync(temporary, { force: true })
+    } catch {
+      // The temporary file is harmless.
+    }
     // Callers must be able to tell whether the queue really changed: a silent
     // failure would report a deletion that the next start never performs.
     trace('queue', 'write-fail', describeError(error))
@@ -819,7 +846,15 @@ function writePendingTrash(items) {
  */
 function applyPendingTrashOps(ops) {
   if (!(ops instanceof Map) || ops.size === 0) return true
-  const latest = readPendingTrash()
+  const state = readPendingTrashState()
+  if (state.ok !== true) {
+    // Merging into an unreadable or corrupt queue would write a file that only
+    // contains this caller's ids and silently drop every record we could not
+    // read. Refuse instead of guessing.
+    trace('queue', 'write-refused', state.error ?? 'unreadable')
+    return false
+  }
+  const latest = state.items
   for (const [id, record] of ops) {
     if (record === null) delete latest[id]
     else latest[id] = record
@@ -1290,10 +1325,25 @@ function collectDirectoryEntries(root, prefix, entries, budget) {
     for (const child of children) {
       const absolute = join(current.dir, child.name)
       const relative = current.rel === '' ? child.name : `${current.rel}/${child.name}`
+      // A session directory is the user's data, but a link inside it can point
+      // outside the tree; never follow one into the package (and never fail the
+      // whole export on a link to a directory).
+      if (child.isSymbolicLink()) continue
       if (child.isDirectory()) {
         stack.push({ dir: absolute, rel: relative })
         continue
       }
+      let size = 0
+      try {
+        const info = statSync(absolute)
+        if (!info.isFile()) continue
+        size = info.size
+      } catch {
+        continue
+      }
+      // Check the budget before reading: a single oversized file must not be
+      // loaded into memory only to be rejected afterwards.
+      if (used + size > budget) throw new Error('导出包超过体积上限（512 MB），请分批导出')
       const data = readFileSync(absolute)
       used += data.length
       if (used > budget) throw new Error('导出包超过体积上限（512 MB），请分批导出')
@@ -1879,8 +1929,16 @@ function safeZipSegments(name) {
  * @param {Buffer} buffer archive bytes.
  * @returns {Array<{ name: string, data: Buffer }>} members in directory order.
  */
-function readZipEntries(buffer) {
+function readZipEntries(buffer, limits = {}) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 22) throw new Error('不是有效的 ZIP 文件')
+  // Tests may pass a smaller cap to exercise the limit without building a
+  // gigabyte-sized bomb.
+  const unpackedLimit = Number(limits.unpackedLimit) > 0
+    ? Number(limits.unpackedLimit)
+    : IMPORT_UNPACKED_BYTES_LIMIT
+  const residentLimit = Number(limits.residentLimit) > 0
+    ? Number(limits.residentLimit)
+    : IMPORT_RESIDENT_BYTES_LIMIT
   const searchStart = Math.max(0, buffer.length - 65557)
   let eocd = -1
   for (let offset = buffer.length - 22; offset >= searchStart; offset -= 1) {
@@ -1919,7 +1977,7 @@ function readZipEntries(buffer) {
       throw new Error('暂不支持 ZIP64 格式的包')
     }
     unpacked += uncompressedSize
-    if (unpacked > IMPORT_UNPACKED_BYTES_LIMIT) throw new Error('包解压后体积超过上限')
+    if (unpacked > unpackedLimit) throw new Error('包解压后体积超过上限')
     if (buffer.readUInt32LE(localOffset) !== 0x04034b50) throw new Error('ZIP 本地文件头损坏')
     const localNameLength = buffer.readUInt16LE(localOffset + 26)
     const localExtraLength = buffer.readUInt16LE(localOffset + 28)
@@ -1927,22 +1985,38 @@ function readZipEntries(buffer) {
     if (dataStart + compressedSize > buffer.length) throw new Error('ZIP 数据越界')
     const raw = buffer.subarray(dataStart, dataStart + compressedSize)
     let data
-    if (method === 0) data = raw
-    else if (method === 8) data = inflateRawSync(raw)
-    else throw new Error(`不支持的 ZIP 压缩方式：${method}`)
-    // The declared size in the directory is attacker-controlled: a crafted
-    // deflate stream can expand far past it, so the real output is counted too.
+    if (method === 0) {
+      data = raw
+    } else if (method === 8) {
+      // The declared size in the directory is attacker-controlled. Cap the
+      // inflater at the remaining budget so a deflate bomb is stopped while it
+      // is still small instead of being allocated first and rejected afterwards.
+      const remaining = Math.min(unpackedLimit - unpackedActual, residentLimit - resident)
+      if (remaining <= 0) throw new Error('包解压后体积超过上限')
+      try {
+        data = inflateRawSync(raw, { maxOutputLength: remaining })
+      } catch (error) {
+        if (error && error.code === 'ERR_BUFFER_TOO_LARGE') {
+          throw new Error('包解压后体积超过上限（解压已提前停止）')
+        }
+        throw error
+      }
+    } else {
+      throw new Error(`不支持的 ZIP 压缩方式：${method}`)
+    }
+    // Count the real output as well: a deflate stream may still expand past its
+    // declared size inside the cap.
     unpackedActual += data.length
-    if (unpackedActual > IMPORT_UNPACKED_BYTES_LIMIT) throw new Error('包解压后体积超过上限')
+    if (unpackedActual > unpackedLimit) throw new Error('包解压后体积超过上限')
     // Every member stays in memory until the import finishes, so the archive and
     // its decompressed members have to fit together. Without this cap a package
     // inside the size limits could still exhaust the Host heap and kill DSH;
     // failing with a readable message is the better outcome.
     resident += data.length
-    if (resident > IMPORT_RESIDENT_BYTES_LIMIT) {
+    if (resident > residentLimit) {
       throw new Error(
         `包内数据需要同时占用 ${Math.round(resident / (1024 * 1024))} MB 内存，超过上限 `
-        + `${Math.round(IMPORT_RESIDENT_BYTES_LIMIT / (1024 * 1024))} MB；请分多次导出后再导入`,
+        + `${Math.round(residentLimit / (1024 * 1024))} MB；请分多次导出后再导入`,
       )
     }
     entries.push({ name: entryName, data })
@@ -2289,7 +2363,10 @@ function collectLogAttachments(buffer, into, onIncomplete = null) {
     if (typeof onIncomplete === 'function') onIncomplete()
     return 0
   }
-  return collectAttachmentRefsFromText(outcome.text, into)
+  return collectAttachmentRefsFromText(outcome.text, into, (invalid) => {
+    trace('attach', 'log-lines-invalid', `bytes=${buffer.length} invalidLines=${invalid}`)
+    if (typeof onIncomplete === 'function') onIncomplete()
+  })
 }
 
 /**
@@ -2297,16 +2374,23 @@ function collectLogAttachments(buffer, into, onIncomplete = null) {
  *
  * @param {string} text decoded log text.
  * @param {Map<string, object>} into accumulated references keyed by digest.
+ * @param {((invalidLines: number) => void) | null} [onInvalid] called once when
+ *   a non-empty line that mentions `attachmentId` cannot be parsed.
  * @returns {number} references found in this text.
  */
-function collectAttachmentRefsFromText(text, into) {
+function collectAttachmentRefsFromText(text, into, onInvalid = null) {
   let found = 0
+  let invalid = 0
   for (const line of text.split('\n')) {
     if (line.indexOf('attachmentId') < 0) continue
     let event = null
     try {
       event = JSON.parse(line)
     } catch {
+      // A frame can inflate cleanly while its JSONL lines are damaged. Silently
+      // skipping such a line would hide a reference from the owner index and
+      // could let the cleanup delete an attachment that is still in use.
+      invalid += 1
       continue
     }
     const stack = [event]
@@ -2337,6 +2421,7 @@ function collectAttachmentRefsFromText(text, into) {
       for (const value of Object.values(node)) stack.push(value)
     }
   }
+  if (invalid > 0 && typeof onInvalid === 'function') onInvalid(invalid)
   return found
 }
 
@@ -2429,6 +2514,26 @@ function buildAttachmentMembers(refs, budget) {
       missing.push(ref)
       continue
     }
+    let size = 0
+    try {
+      const info = statSync(local.path)
+      if (!info.isFile()) {
+        missing.push(ref)
+        continue
+      }
+      size = info.size
+    } catch {
+      missing.push(ref)
+      continue
+    }
+    // An object that exists but does not fit the archive budget is skipped, not
+    // missing: reporting it as missing would tell the receiver to expect a
+    // degraded reference when the bytes are actually on this machine. Check the
+    // size before reading so an object that cannot fit is never loaded.
+    if (size > budget - bytes) {
+      skipped.push(ref)
+      continue
+    }
     let data = null
     try {
       data = readFileSync(local.path)
@@ -2436,9 +2541,6 @@ function buildAttachmentMembers(refs, budget) {
       missing.push(ref)
       continue
     }
-    // An object that exists but does not fit the archive budget is skipped, not
-    // missing: reporting it as missing would tell the receiver to expect a
-    // degraded reference when the bytes are actually on this machine.
     if (data.length > budget - bytes) {
       skipped.push(ref)
       continue
@@ -2905,8 +3007,17 @@ function readZipMemberFromFile(fd, entry, maxBytes = 4 * 1024 * 1024) {
   const raw = readFileRange(fd, dataStart, entry.compressedSize)
   if (entry.method === 0) return raw
   if (entry.method === 8) {
-    // The declared size is not trusted; the inflated bytes are what allocate.
-    const data = inflateRawSync(raw)
+    // The declared size is not trusted; cap the inflater at maxBytes so the
+    // limit holds before the bytes are allocated, not only after.
+    let data
+    try {
+      data = inflateRawSync(raw, { maxOutputLength: maxBytes })
+    } catch (error) {
+      if (error && error.code === 'ERR_BUFFER_TOO_LARGE') {
+        throw new Error('包内文件过大（解压已提前停止）')
+      }
+      throw error
+    }
     if (data.length > maxBytes) throw new Error('包内文件过大')
     return data
   }
@@ -3604,7 +3715,7 @@ function restorePackageAttachments(entries, refs = null) {
       }
       // A package is untrusted input: the object name is its SHA-256, so the
       // bytes are verified before they may enter the content-addressed store.
-      // The size shortcut used by the delete path is not applied here.
+      // Every object is hashed in full here; the delete path streams large files in chunks.
       const expected = expectedAttachmentDigest(entry.segments)
       if (expected === null) {
         // A member this importer cannot name a digest for cannot be verified,
@@ -4115,16 +4226,24 @@ function cachedTrashSize(name, entryDir) {
   return size
 }
 
-function readTrashEntries() {
+function readTrashEntries(health = null) {
   // A missing trash root only means no entry was ever physically moved; queued
-  // deferred deletions still belong in the list.
+  // deferred deletions still belong in the list. Any other failure (permission,
+  // not-a-directory, I/O) means the bin's references cannot be known, so the
+  // owner index must be marked incomplete.
   let names = []
   try {
     names = readdirSync(TRASH_ROOT, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
-  } catch {
+  } catch (error) {
     names = []
+    if (!(error && error.code === 'ENOENT')) {
+      trace('trash', 'root-unreadable', describeError(error))
+      if (health !== null && typeof health === 'object') {
+        health.incomplete = (health.incomplete ?? 0) + 1
+      }
+    }
   }
 
   const entries = []
@@ -4283,6 +4402,7 @@ async function trashSessions(ctx, rawIds, signal, includeForks, progress = null)
   // Queue changes are applied by id on top of the latest file; a snapshot
   // write here could resurrect a record that another request restored.
   const pendingOps = new Map()
+  const deferredIds = new Set()
   const results = []
   const families = []
 
@@ -4344,6 +4464,7 @@ async function trashSessions(ctx, rawIds, signal, includeForks, progress = null)
           wasArchived,
           archivedByDelete: !wasArchived,
         })
+        deferredIds.add(member.id)
         trace('trash', 'deferred', `id=${member.id} family=${family.rootId}`)
         appendOperation({ action: 'defer', sessionId: member.id, title: member.title, role: member.role })
         results.push({ id: member.id, familyRoot: family.rootId, role: member.role, status: 'deferred' })
@@ -4425,6 +4546,14 @@ async function trashSessions(ctx, rawIds, signal, includeForks, progress = null)
 
   if (pendingOps.size > 0 && applyPendingTrashOps(pendingOps) !== true) {
     trace('trash', 'queue-write-failed', `ids=${pendingOps.size}`)
+    // "deferred" promises a move on the next start; without a durable queue
+    // record that promise is false, so report these as failed instead.
+    for (const result of results) {
+      if (deferredIds.has(result.id) && result.status === 'deferred') {
+        result.status = 'failed'
+        result.reason = '队列写入失败，重启后不会自动移入回收站；请重试'
+      }
+    }
   }
 
   return { results, families }
@@ -4469,8 +4598,16 @@ async function restoreTrashEntries(ctx, rawNames, signal, options = {}) {
         // Drop only the destructive intent: the delete itself stays queued, so
         // the session remains hidden and still moves into the bin next start.
         const { purge, purgeRequestedAt, ...kept } = queued
-        currentPending[pendingId] = kept
-        writePendingTrash(currentPending)
+        if (applyPendingTrashOps(new Map([[pendingId, kept]])) !== true) {
+          trace('restore', 'queue-write-failed', `cancel-purge id=${pendingId}`)
+          results.push({
+            entryName: rawName,
+            sessionId: pendingId,
+            status: 'failed',
+            reason: '队列写入失败；永久删除意图仍保留，请重试取消',
+          })
+          continue
+        }
         trace('restore', 'end', `cancel-purge id=${pendingId}`)
         appendOperation({
           action: 'cancel-purge',
@@ -4496,8 +4633,18 @@ async function restoreTrashEntries(ctx, rawNames, signal, options = {}) {
         // A kept purge intent would destroy the session the user just asked to
         // restore on the next start, so the destructive flag is dropped first.
         const { purge, purgeRequestedAt, ...keptRecord } = record
-        applyPendingTrashOps(new Map([[pendingId, keptRecord]]))
-        results.push({ entryName: rawName, sessionId: pendingId, status: 'failed', reason: `取消归档失败：${describeError(error)}` })
+        const dropped = applyPendingTrashOps(new Map([[pendingId, keptRecord]])) === true
+        const hadPurge = record.purge === true
+        results.push({
+          entryName: rawName,
+          sessionId: pendingId,
+          status: 'failed',
+          reason: hadPurge
+            ? (dropped
+              ? `取消归档失败：${describeError(error)}；已取消永久删除标记`
+              : `取消归档失败：${describeError(error)}；永久删除标记仍保留，请重试取消永久删除`)
+            : `取消归档失败：${describeError(error)}`,
+        })
         continue
       }
       // Delete by id against the latest file: the un-archive await above may
@@ -4509,12 +4656,22 @@ async function restoreTrashEntries(ctx, rawNames, signal, options = {}) {
         // so the destructive intent is dropped even when the write only
         // partially succeeds.
         const { purge, purgeRequestedAt, ...keptRecord } = record
-        if (applyPendingTrashOps(new Map([[pendingId, keptRecord]])) !== true) {
-          trace('restore', 'queue-write-failed', `id=${pendingId} purge-intent-dropped=false`)
-        } else {
-          trace('restore', 'queue-write-failed', `id=${pendingId} purge-intent-dropped=true`)
-        }
-        results.push({ entryName: rawName, sessionId: pendingId, status: 'failed', reason: '队列写入失败；已取消永久删除标记，请重试' })
+        const dropped = applyPendingTrashOps(new Map([[pendingId, keptRecord]])) === true
+        trace('restore', 'queue-write-failed', `id=${pendingId} purge-intent-dropped=${dropped}`)
+        const hadPurge = record.purge === true
+        results.push({
+          entryName: rawName,
+          sessionId: pendingId,
+          status: 'failed',
+          // Only claim the destructive flag was dropped when the second write
+          // really succeeded; otherwise the next start would still purge the
+          // session the user tried to restore.
+          reason: hadPurge
+            ? (dropped
+              ? '队列写入失败；已取消永久删除标记，请重试恢复'
+              : '队列写入失败；永久删除标记仍保留，请重试取消永久删除')
+            : '队列写入失败，请重试',
+        })
         continue
       }
       trace('restore', 'end', `ok pending id=${pendingId}`)
@@ -4691,26 +4848,27 @@ function collectSessionAttachmentRefs(sessionDir, health = null) {
       markIncomplete(`undecodable ${basename(logPath)}`)
       continue
     }
-    collectAttachmentRefsFromText(outcome.text, refs)
+    collectAttachmentRefsFromText(outcome.text, refs, (invalid) => {
+      markIncomplete(`invalid-jsonl ${basename(logPath)} lines=${invalid}`)
+    })
   }
   return refs
 }
 
 /**
- * Index which remaining session references each attachment.
+ * Read the cached per-session attachment signatures and digest lists.
  *
- * Scans the live store and the recycle bin: a trashed session can be restored,
- * so it still counts as an owner. Roughly 2 s for 120 logs / 60 MB.
- *
- * @param {Set<string>} excludedIds session ids that are being deleted.
- * @returns {Map<string, Set<string>>} owner session ids per digest.
+ * @returns {Record<string, { signature: string, digests: string[] }>} cache, or an empty object when missing/invalid.
  */
 function readAttachmentIndexCache() {
   try {
     const parsed = JSON.parse(readFileSync(ATTACHMENT_INDEX_CACHE, 'utf8'))
-    return parsed && typeof parsed === 'object' && parsed.sessions && typeof parsed.sessions === 'object'
-      ? parsed.sessions
-      : {}
+    // The file is a derived cache, but a different schema or a malformed entry
+    // must never be read as "this session references these digests" — that
+    // would hide real owners from the cleanup guard. Treat it as a miss.
+    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return {}
+    if (!parsed.sessions || typeof parsed.sessions !== 'object' || Array.isArray(parsed.sessions)) return {}
+    return parsed.sessions
   } catch {
     return {}
   }
@@ -4750,6 +4908,16 @@ function sessionLogSignature(sessionDir) {
   return parts.join('|')
 }
 
+/**
+ * Index which remaining session references each attachment.
+ *
+ * Scans the live store and the recycle bin: a trashed session can be restored,
+ * so it still counts as an owner. Roughly 2 s for 120 logs / 60 MB.
+ *
+ * @param {Set<string>} excludedIds session ids that are being deleted.
+ * @param {{ incomplete?: number, rootUnreadable?: boolean } | null} [health] completeness counters filled during the scan.
+ * @returns {Map<string, Set<string>>} owner session ids per digest.
+ */
 function buildAttachmentOwners(excludedIds, health = null) {
   const owners = new Map()
   const markIncomplete = (reason) => {
@@ -4789,7 +4957,9 @@ function buildAttachmentOwners(excludedIds, health = null) {
       const key = `${project.name}/${id}`
       const signature = sessionLogSignature(sessionDir)
       const cached = signature !== null ? previousCache[key] : undefined
-      if (cached && cached.signature === signature && Array.isArray(cached.digests)) {
+      if (cached && typeof cached.signature === 'string' && cached.signature === signature
+        && Array.isArray(cached.digests)
+        && cached.digests.every((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))) {
         for (const hash of cached.digests) remember(hash, id)
         nextCache[key] = cached
         continue
@@ -4805,7 +4975,7 @@ function buildAttachmentOwners(excludedIds, health = null) {
     }
   }
   writeAttachmentIndexCache(nextCache)
-  for (const entry of readTrashEntries()) {
+  for (const entry of readTrashEntries(health)) {
     const id = typeof entry.sessionId === 'string' && entry.sessionId !== ''
       ? entry.sessionId
       : entry.entryName
@@ -4817,16 +4987,6 @@ function buildAttachmentOwners(excludedIds, health = null) {
   return owners
 }
 
-/**
- * Delete one content-addressed attachment from every path that can hold it.
- *
- * The digest is verified against the bytes before a file leaves the disk, so a
- * wrong shard, a foreign file or a damaged object is kept rather than silently
- * destroyed.
- *
- * @param {string} hash attachment digest.
- * @returns {{ deleted: number, bytes: number, failed: number }} deletion counters.
- */
 /**
  * Clear the read-only bit DSH puts on every content-addressed attachment.
  *
@@ -4879,6 +5039,16 @@ function removeAttachmentPath(target, recursive = false) {
   }
 }
 
+/**
+ * Delete one content-addressed attachment from every path that can hold it.
+ *
+ * The digest is verified against the bytes before a file leaves the disk, so a
+ * wrong shard, a foreign file or a damaged object is kept rather than silently
+ * destroyed.
+ *
+ * @param {string} hash attachment digest.
+ * @returns {{ deleted: number, bytes: number, failed: number, deletedPaths: number, failedPaths: number, errorCodes: Record<string, number> }} deletion counters.
+ */
 function deleteAttachmentObject(hash) {
   const shard = hash.slice(0, 2)
   // `deleted` / `failed` count digests, so the dialog and the preflight agree;
@@ -5240,8 +5410,8 @@ function buildOrphanReport() {
     // cleanup both use this count rather than re-deriving it from the slice.
     verifiedCount,
     unverifiedCount,
-    // Candidates this run deliberately did not hash; delete the verified batch
-    // and open the panel again to verify the next one.
+    // Candidates this run deliberately did not hash; after the verified batch
+    // is cleaned the panel reloads and verifies the next one.
     deferredCount,
     indexIncomplete,
     candidates: candidates.slice(0, 500),
@@ -5461,6 +5631,14 @@ async function purgeTrashEntries(rawNames) {
 
   if (pendingOps.size > 0 && applyPendingTrashOps(pendingOps) !== true) {
     trace('purge', 'queue-write-failed', `ids=${pendingOps.size}`)
+    // The queued permanent-delete intent did not reach disk; never let the
+    // dialog say "queued" for a record that is not in the queue.
+    for (const result of results) {
+      if (result.status === 'queued' && pendingOps.has(result.sessionId)) {
+        result.status = 'failed'
+        result.reason = '队列写入失败，永久删除意图未保存；请重试'
+      }
+    }
   }
 
   let attachments = null
@@ -5484,7 +5662,8 @@ async function purgeTrashEntries(rawNames) {
   trace(
     'purge',
     'end',
-    `purged=${purged.length} queued=${queued.length} failed=${results.length - purged.length - queued.length} `
+    `purged=${purged.length} queued=${results.filter((result) => result.status === 'queued').length} `
+      + `failed=${results.filter((result) => result.status === 'failed').length} `
       + (attachments === null
         ? 'attachments=none'
         : `attachments deleted=${attachments.deleted} keptShared=${attachments.keptShared} `
@@ -5886,7 +6065,12 @@ function sweepPhantomTrashEntries(pendingIds) {
 }
 
 async function flushPendingTrash(ctx) {
-  const items = readPendingTrash()
+  const queueState = readPendingTrashState()
+  if (queueState.ok !== true) {
+    trace('trash', 'queue-unreadable', queueState.error ?? 'unreadable')
+    return
+  }
+  const items = queueState.items
   const ids = Object.keys(items)
   if (ids.length === 0) return
 
@@ -5910,6 +6094,14 @@ async function flushPendingTrash(ctx) {
   for (const id of ids) {
     const record = items[id] && typeof items[id] === 'object' ? items[id] : {}
     try {
+      // Earlier iterations awaited, so another request may have restored or
+      // rewritten this record in the meantime.
+      const queuedNow = readPendingTrashState()
+      if (queuedNow.ok !== true || queuedNow.items[id] === undefined
+        || JSON.stringify(queuedNow.items[id]) !== JSON.stringify(record)) {
+        trace('trash', 'deferred-skip', `id=${id} queue changed before flush`)
+        continue
+      }
       if (isLoaded(id)) {
         remaining[id] = record
         trace('trash', 'deferred-skip', `id=${id} loaded again`)
@@ -5999,6 +6191,19 @@ async function flushPendingTrash(ctx) {
           // Already unpinned or unknown; both are harmless.
         }
       }
+      // The awaits above let another window open the session or restore it.
+      // Re-check both guards immediately before anything is written or moved.
+      if (isLoaded(id)) {
+        remaining[id] = record
+        trace('trash', 'deferred-skip', `id=${id} loaded again during flush`)
+        continue
+      }
+      const stillQueued = readPendingTrashState()
+      if (stillQueued.ok !== true || stillQueued.items[id] === undefined
+        || JSON.stringify(stillQueued.items[id]) !== JSON.stringify(record)) {
+        trace('trash', 'deferred-skip', `id=${id} queue changed during flush`)
+        continue
+      }
       // Only a directory this attempt created may be removed again on failure;
       // an existing entry of the same name belongs to an earlier attempt.
       let entryDirCreated = false
@@ -6074,14 +6279,21 @@ async function flushPendingTrash(ctx) {
   }
   // Merge instead of replacing: a restore or a fresh delete can rewrite the
   // queue while this flush runs, and writing back only `remaining` would drop
-  // whatever it just added.
-  const latest = readPendingTrash()
-  const merged = { ...latest }
-  for (const id of ids) {
-    if (remaining[id] !== undefined) merged[id] = remaining[id]
-    else delete merged[id]
+  // whatever it just added. Only remove records that are still exactly the
+  // snapshot this flush consumed; a concurrently rewritten record is kept.
+  const latestState = readPendingTrashState()
+  if (latestState.ok !== true) {
+    trace('trash', 'flush-merge-skip', latestState.error ?? 'unreadable')
+    return
   }
-  writePendingTrash(merged)
+  const merged = { ...latestState.items }
+  for (const id of ids) {
+    if (remaining[id] !== undefined) continue
+    const current = latestState.items[id]
+    if (current === undefined) continue
+    if (JSON.stringify(current) === JSON.stringify(items[id])) delete merged[id]
+  }
+  if (writePendingTrash(merged) !== true) trace('trash', 'flush-queue-write-failed', '')
 }
 
 /**
@@ -6475,5 +6687,8 @@ export const __test = process.env.DSH_SESSIONS_LIBRARY_TEST === '1'
       restoreWorkspaceFiles,
       buildOrphanReport,
       cleanupOrphans,
+      readZipEntries,
+      peekPackageMeta,
+      collectDirectoryEntries,
     }
   : null

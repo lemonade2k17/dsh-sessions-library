@@ -4,11 +4,35 @@
 
 ## [未发布]
 
-（暂无代码变更；本次仅发布后文档校对，见下）
+（暂无）
+
+## [0.7.7] - 2026-12-18
+
+### 修复
+
+- **回收站为空 / 搜索无结果时「清理孤立附件」面板不可达**（0.7.6 已知缺陷）：`renderTrash` 的空态提前返回会跳过整个孤立附件区。现在该区域独立渲染，加载、读取失败、空回收站、搜索无匹配、正常列表五种状态都能显示错误提示、索引不完整提示、统计与「确认清理 / 关闭」按钮。
+- **待处理队列的读失败 / 损坏不再被当作空队列**：新增 `readPendingTrashState()` 区分“文件不存在（合法空）”与“读错 / 坏 JSON / 缺 items”；损坏文件仍备份为 `.corrupt-*`，但 `applyPendingTrashOps` 拒绝在不可读的队列上合并写，避免写回时丢掉读不出来的其他记录。
+- **队列写失败如实回报**：取消永久删除改为通过 `applyPendingTrashOps` 并检查结果，失败返回 failed（“永久删除意图仍保留，请重试取消”）；恢复流程的“删除队列项失败”与“取消归档失败”两个回滚分支也按第二次写入的结果措辞——只有确实去掉 `purge` 才说“已取消永久删除标记”，否则明说“永久删除标记仍保留，请重试取消永久删除”；`trashSessions` 的 deferred 结果与 `purgeTrashEntries` 的 queued 结果在队列写失败时改报 failed 并说明原因，界面不再显示“已排队 / 已延迟”。
+- **回收站根目录不可读不再被当成“没有回收站”**：`readTrashEntries(health)` 对非 ENOENT 的读取错误记入 `health.incomplete` 并写 trace；`buildAttachmentOwners` 传入 health，孤儿预检 / 清理与永久删除的附件计划都会保守拒绝。
+- **启动整理 `flushPendingTrash` 的竞态**：每轮开头与 `await` 之后重新读取队列并比对快照；`isLoaded` 在 `await` 之后、写 manifest 与移动之前再查一次；收尾只删除仍与快照完全一致的记录，并发恢复 / 改写的记录保留，不再用旧快照覆盖最新队列。
+- **ZIP 解压炸弹**：`inflateRawSync` 按剩余预算传 `maxOutputLength`（导入解压与 manifest 预览都覆盖），超过时在分配前终止并报“解压已提前停止”；原 1.5 GB / 384 MB 上限与后续大小检查仍在。
+- **导出预算与链接**：导出会话目录先 `stat` 判剩余预算再读文件（附件成员同样先 stat），不再先整文件读入再拒绝；会话目录里的符号链接 / junction 直接跳过，不再跟随到目录外或因 `EISDIR` 中断导出。
+- **附件索引缓存校验**：读取时要求 `version === 1`、`sessions` 为对象；缓存命中时逐条校验摘要为 64 位小写十六进制，坏条目丢弃并重扫该会话。
+- **JSONL 坏行计入不完整**：含 `attachmentId` 但 `JSON.parse` 失败的行使该会话扫描标为 incomplete（附件清理保守拒绝），导出同样计入 `attachmentScanIncomplete`。
+- 过时注释与错位 JSDoc 修正：`index.js` 顶部路由说明、两处旧注释、`buildAttachmentOwners` / `deleteAttachmentObject` 的 JSDoc 归位，`client.js` 注释换行。
+
+### 测试
+
+- 回归 48 项（新增 10 项）：损坏队列拒绝合并写；回收站根不可读阻断孤立清理；flush 期间队列被清空 / 改写时不移动会话；正常 deflate ZIP 可读；deflate 炸弹在输出上限被提前停止（两个入口）；导出遍历跳过 junction 且先判预算；坏缓存摘要被丢弃重扫；坏 JSONL 行标记不完整；恢复时队列写入失败且无法去掉永久删除标记会如实说明且不覆盖损坏队列。命令行 Node v24.19 与 Electron Node v24.22.3 均通过。
+
+### 验证
+
+- `npm run check` 通过；`npm test` 48/48（CLI Node v24.19.0 与 Electron Node v24.22.3）。
+- 0.3.0-rc.2 真宿主上 0.7.6 的重启加载与自检已通过（2026-12-18 10:25 日志：`plugin activated`、`route registered 19`、selftest ok）；0.7.7 安装后需重启 DSH 才会加载，Host 运行态验证待重启确认；客户端界面（空回收站下的孤立附件面板等）仅静态核验，需重启后人工点验。
 
 ### 文档
 
-- 2026-12-18 发布后文档对齐（纯文档，不改代码与制品）：README / docs/design.md 更新为 19 条路由、孤立附件清理入口与已知缺陷、附件 `file-objects` 与 `attachment-index.json`、待处理条目可恢复、导入顺序与自动化测试；0.7.6 的验证状态补记为真宿主 Host 已验证、客户端界面待实测。
+- 0.7.6 发布后的文档对齐一并纳入本版：README / docs/design.md 更新为 19 条路由、孤立附件入口、`file-objects` 与 `attachment-index.json`、待处理条目可恢复、导入顺序、自动化测试与真宿主验证范围；本版再移除已修复的“回收站为空时清理面板不显示”已知缺陷条目。
 
 ## [0.7.6] - 2026-12-15
 

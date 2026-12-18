@@ -7,9 +7,9 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, chmodSync, readdirSync, statSync, appendFileSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, chmodSync, readdirSync, statSync, appendFileSync, symlinkSync, renameSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { zstdCompressSync } from 'node:zlib'
+import { deflateRawSync, zstdCompressSync } from 'node:zlib'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -40,6 +40,9 @@ const {
   restoreWorkspaceFiles,
   buildOrphanReport,
   cleanupOrphans,
+  readZipEntries,
+  peekPackageMeta,
+  collectDirectoryEntries,
 } = __test
 
 // The whole suite must stay inside the temporary home.
@@ -60,6 +63,51 @@ for (const dir of [sessionsRoot, trashRoot, objectsDir, filesDir, aliasesDir]) m
 
 const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex')
 const frame = (text) => zstdCompressSync(Buffer.from(text, 'utf8'))
+
+/**
+ * Build a small ZIP archive for the reader tests. CRC is left at zero because
+ * the importer does not trust it; declaredSize lets a test lie about the
+ * inflated length, the way a crafted archive does.
+ */
+function buildTestZip(members) {
+  const chunks = []
+  const central = []
+  let offset = 0
+  for (const member of members) {
+    const nameBytes = Buffer.from(member.name, 'utf8')
+    const method = member.method ?? 8
+    const declared = member.declaredSize ?? member.raw.length
+    const local = Buffer.alloc(30 + nameBytes.length)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(method, 8)
+    local.writeUInt32LE(member.raw.length, 18)
+    local.writeUInt32LE(declared, 22)
+    local.writeUInt16LE(nameBytes.length, 26)
+    nameBytes.copy(local, 30)
+    chunks.push(local, member.raw)
+    const entry = Buffer.alloc(46 + nameBytes.length)
+    entry.writeUInt32LE(0x02014b50, 0)
+    entry.writeUInt16LE(20, 4)
+    entry.writeUInt16LE(20, 6)
+    entry.writeUInt16LE(method, 10)
+    entry.writeUInt32LE(member.raw.length, 20)
+    entry.writeUInt32LE(declared, 24)
+    entry.writeUInt16LE(nameBytes.length, 28)
+    entry.writeUInt32LE(offset, 42)
+    nameBytes.copy(entry, 46)
+    central.push(entry)
+    offset += local.length + member.raw.length
+  }
+  const directory = Buffer.concat(central)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(members.length, 8)
+  eocd.writeUInt16LE(members.length, 10)
+  eocd.writeUInt32LE(directory.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...chunks, directory, eocd])
+}
 
 function writeObject(dir, bytes) {
   const hash = sha256(bytes)
@@ -532,6 +580,165 @@ check('an attachment member without a verifiable layout is refused', () => {
   const outcome = restorePackageAttachments([{ segments: ['v1', 'mystery', 'x'], data: Buffer.from('x') }], null)
   assert.equal(outcome.failed, 1)
   assert.equal(outcome.restored, 0)
+})
+
+// --- 0.7.7 additions --------------------------------------------------------
+
+check('a corrupt queue refuses merged writes instead of dropping records', () => {
+  const queueFile = join(home, 'sessions-library', 'pending-trash.json')
+  mkdirSync(join(home, 'sessions-library'), { recursive: true })
+  writeFileSync(queueFile, '{broken json')
+  const changed = applyPendingTrashOps(new Map([['replacement', { requestedAt: 5 }]]))
+  assert.equal(changed, false)
+  assert.equal(readFileSync(queueFile, 'utf8'), '{broken json')
+  rmSync(queueFile, { force: true })
+  for (const name of readdirSync(join(home, 'sessions-library')).filter((entry) => entry.startsWith('pending-trash.json.corrupt-'))) {
+    rmSync(join(home, 'sessions-library', name), { force: true })
+  }
+})
+
+check('an unreadable trash root blocks orphan cleanup', () => {
+  const orphan = writeObject(objectsDir, Buffer.from('trash-root-orphan', 'utf8'))
+  const aside = join(home, 'sessions-trash-aside')
+  renameSync(trashRoot, aside)
+  writeFileSync(trashRoot, 'not a directory')
+  try {
+    const report = buildOrphanReport()
+    assert.equal(report.indexIncomplete, true)
+    const outcome = cleanupOrphans([orphan.hash])
+    assert.equal(outcome.indexIncomplete, true)
+    assert.equal(outcome.deleted, 0)
+    assert.equal(existsSync(orphan.path), true)
+  } finally {
+    rmSync(trashRoot, { force: true })
+    renameSync(aside, trashRoot)
+  }
+})
+
+check('flush re-checks the queue after awaits and leaves a restored session in place', async () => {
+  const id = 'session-queued-race'
+  const dir = makeSession(id, logFrames(id, []))
+  writePendingTrash({ [id]: { requestedAt: 1, workspaces: [], wasArchived: false } })
+  const registry = {
+    list: () => [],
+    unarchiveSession: async () => { writePendingTrash({}) },
+  }
+  await flushPendingTrash({ get: (name) => (name === 'workspaceRegistry' ? registry : undefined) })
+  assert.equal(existsSync(dir), true, 'the restored session must stay in the live store')
+  assert.equal(readPendingTrash()[id], undefined)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+check('flush keeps a queue record that changed while it was waiting', async () => {
+  const id = 'session-queued-race2'
+  const dir = makeSession(id, logFrames(id, []))
+  const initial = { requestedAt: 1, workspaces: [], wasArchived: false }
+  writePendingTrash({ [id]: initial })
+  const registry = {
+    list: () => [],
+    unarchiveSession: async () => {
+      writePendingTrash({ [id]: { ...initial, purge: true, purgeRequestedAt: 2 } })
+    },
+  }
+  await flushPendingTrash({ get: (name) => (name === 'workspaceRegistry' ? registry : undefined) })
+  assert.equal(existsSync(dir), true)
+  const after = readPendingTrash()[id]
+  assert.ok(after, 'the concurrently rewritten record must survive')
+  assert.equal(after.purge, true)
+  writePendingTrash({})
+  rmSync(dir, { recursive: true, force: true })
+})
+
+check('a normal deflated ZIP member still reads', () => {
+  const data = Buffer.from('hello zip', 'utf8')
+  const zip = buildTestZip([{ name: 'a.txt', raw: deflateRawSync(data), declaredSize: data.length }])
+  const entries = readZipEntries(zip)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].name, 'a.txt')
+  assert.equal(entries[0].data.toString('utf8'), 'hello zip')
+})
+
+check('a deflate bomb is stopped at the output cap, not allocated first', () => {
+  const data = Buffer.alloc(5 * 1024 * 1024, 0x41)
+  const zip = buildTestZip([{ name: 'manifest.json', raw: deflateRawSync(data), declaredSize: 64, method: 8 }])
+  assert.throws(
+    () => readZipEntries(zip, { unpackedLimit: 4096, residentLimit: 4096 }),
+    /包解压后体积超过上限（解压已提前停止）/,
+  )
+  const bombPath = join(home, 'manifest-bomb.zip')
+  writeFileSync(bombPath, zip)
+  const meta = peekPackageMeta(bombPath)
+  assert.equal(meta.valid, false)
+  assert.match(meta.reason, /包内文件过大（解压已提前停止）/)
+  rmSync(bombPath, { force: true })
+})
+
+check('session export walk skips links and checks the budget before reading', () => {
+  const root = join(home, 'export-walk')
+  const outside = join(home, 'export-outside')
+  mkdirSync(root, { recursive: true })
+  mkdirSync(outside, { recursive: true })
+  writeFileSync(join(root, 'ok.txt'), 'ok')
+  writeFileSync(join(outside, 'secret.txt'), 'secret')
+  symlinkSync(outside, join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
+  const entries = []
+  const used = collectDirectoryEntries(root, 'sessions/s1', entries, 1024 * 1024)
+  assert.equal(used, 2)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].name, 'sessions/s1/ok.txt')
+  assert.equal(entries.some((entry) => entry.name.includes('secret')), false)
+  writeFileSync(join(root, 'big.bin'), Buffer.alloc(2048, 7))
+  assert.throws(() => collectDirectoryEntries(root, 'sessions/s2', [], 1024), /超过体积上限/)
+})
+
+check('a cache entry with malformed digests is discarded and rescanned', () => {
+  const baseline = buildAttachmentOwners(new Set())
+  const cacheFile = join(home, 'cache', 'sessions-library', 'attachment-index.json')
+  const cache = JSON.parse(readFileSync(cacheFile, 'utf8'))
+  assert.equal(cache.version, 1)
+  const key = Object.keys(cache.sessions).find((name) => (
+    Array.isArray(cache.sessions[name].digests) && cache.sessions[name].digests.length > 0
+  ))
+  assert.ok(key, 'the cache must contain at least one scanned session')
+  const original = cache.sessions[key].digests[0]
+  assert.equal(baseline.has(original), true)
+  const invalidDigest = 'z'.repeat(64)
+  cache.sessions[key] = { signature: cache.sessions[key].signature, digests: [invalidDigest] }
+  writeFileSync(cacheFile, JSON.stringify(cache))
+  const after = buildAttachmentOwners(new Set())
+  assert.equal(after.has(invalidDigest), false, 'an invalid cached digest must not become an owner key')
+  assert.equal(after.has(original), true, 'the damaged entry must be rescanned, not trusted')
+})
+
+check('a malformed JSONL line mentioning an attachment makes the scan incomplete', () => {
+  const id = 'session-bad-jsonl'
+  const digest = sha256(Buffer.from('bad-jsonl-owner', 'utf8'))
+  const header = JSON.stringify({ type: 'session', id, cwd: 'C:\\tmp\\project' }) + '\n'
+  const broken = '{"type":"user","attachmentId":"sha256:' + digest + '","name":"lost.png"'
+  const dir = makeSession(id, Buffer.concat([frame(header), frame(broken + '\n')]))
+  const health = { incomplete: 0, rootUnreadable: false }
+  collectSessionAttachmentRefs(dir, health)
+  assert.ok(health.incomplete > 0, 'a broken attachment line must mark the scan incomplete')
+  rmSync(dir, { recursive: true, force: true })
+})
+
+check('a restore that cannot clear a queued purge says so instead of claiming it was cancelled', async () => {
+  const id = 'session-restore-queue-fail'
+  writePendingTrash({ [id]: { requestedAt: 1, familyRoot: id, role: 'root', purge: true, workspaces: [], wasArchived: false } })
+  const queueFile = join(home, 'sessions-library', 'pending-trash.json')
+  const registry = {
+    unarchiveSession: async () => { writeFileSync(queueFile, '{broken json') },
+  }
+  const results = await restoreTrashEntries({ get: (name) => (name === 'workspaceRegistry' ? registry : undefined) }, ['pending:' + id], undefined, {})
+  assert.equal(results[0].status, 'failed')
+  assert.equal(results[0].reason.includes('已取消'), false)
+  assert.equal(results[0].reason.includes('仍保留'), true)
+  assert.equal(readFileSync(queueFile, 'utf8'), '{broken json')
+  rmSync(queueFile, { force: true })
+  for (const name of readdirSync(join(home, 'sessions-library')).filter((entry) => entry.startsWith('pending-trash.json.corrupt-'))) {
+    rmSync(join(home, 'sessions-library', name), { force: true })
+  }
+  writePendingTrash({})
 })
 
 // --- summary ----------------------------------------------------------------
