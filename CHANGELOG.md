@@ -6,13 +6,17 @@
 
 （暂无）
 
+### 文档
+
+- 2026-12-18 发布后文档对齐（纯文档，不改代码与制品）：README / docs/design.md 更新为 19 条路由、孤立附件清理入口与已知缺陷、附件 `file-objects` 与 `attachment-index.json`、待处理条目可恢复、导入顺序与自动化测试；0.7.6 的验证状态补记为真宿主 Host 已验证、客户端界面待实测。
+
 ## [0.7.6] - 2026-12-15
 
 ### 兼容性
 
 - **声明跟上 DSH 0.3.0-rc.2**：`engines.dsh` 从 `>=0.2.1-rc.3 <0.3.0-0` 放宽为 `>=0.2.1-rc.3 <0.4.0-0`（保留上界，不接 0.4.x），并在 `dsh.compatibility.dshReleases` 登记 `0.3.0-rc.2: compatible`。本版仅改兼容声明与文档，运行时逻辑未变。
 - **升级指南核对**：0.2.2-rc.5 → 0.3.0-rc.2 的官方升级指南条目中，没有触及本插件所用 surface 的破坏性变更；Host 侧用到的 `connection.fetch.register`、`sessionController.list`、`sessionPersistence.list`、`sessionQuery.readTitleSnapshots`、`workspaceController.follow`、`workspaceRegistry.list`、`agents.get`，以及 Client 侧 `slots.inject/register` 的 `main`（keyed）与 `sidebar.panellist`（list）插槽，在 0.3.0-rc.2 中契约不变。
-- **验证**：`node --check` 三个入口通过；`test/host.test.mjs` 38 项通过（Node v24.22.3）。测试使用模拟宿主，0.3.0-rc.2 真宿主上的加载与界面行为需重启后验证。
+- **验证**：`node --check` 三个入口通过；`test/host.test.mjs` 38 项通过（Node v24.22.3）。测试使用模拟宿主。2026-12-18 在 DSH 0.3.0-rc.2 真宿主上重启验证：`plugin activated`、`route registered 19`、启动自检成功（workspaces=16、sessions=243）；客户端界面尚未在该版本上实际打开验证。
 
 ### 制品
 
