@@ -1965,6 +1965,7 @@ function readZipEntries(buffer, limits = {}) {
   for (let index = 0; index < count; index += 1) {
     if (buffer.readUInt32LE(cursor) !== 0x02014b50) throw new Error('ZIP 目录损坏')
     const method = buffer.readUInt16LE(cursor + 10)
+    const expectedCrc = buffer.readUInt32LE(cursor + 16)
     const compressedSize = buffer.readUInt32LE(cursor + 20)
     const uncompressedSize = buffer.readUInt32LE(cursor + 24)
     const nameLength = buffer.readUInt16LE(cursor + 28)
@@ -2004,6 +2005,10 @@ function readZipEntries(buffer, limits = {}) {
     } else {
       throw new Error(`不支持的 ZIP 压缩方式：${method}`)
     }
+    // The CRC in the directory is a cheap integrity check for the members that
+    // have no content-addressed name (logs, workspace files, manifest). Verify
+    // the real output, never the declared value.
+    if (crc32(data) !== expectedCrc) throw new Error(`包成员 CRC 校验失败：${entryName}`)
     // Count the real output as well: a deflate stream may still expand past its
     // declared size inside the cap.
     unpackedActual += data.length
@@ -2437,14 +2442,30 @@ function collectAttachmentRefsFromText(text, into, onInvalid = null) {
  * @returns {boolean} whether the reference resolves on the read path.
  */
 function isAttachmentReadable(ref) {
+  if (!ref || typeof ref.hash !== 'string' || !/^[a-f0-9]{64}$/.test(ref.hash)) return false
   const shard = ref.hash.slice(0, 2)
-  if (existsSync(join(ATTACHMENT_IMAGE_DIR, shard, ref.hash))) return true
+  const readable = (filePath) => {
+    try {
+      return hashFileSha256(filePath) === ref.hash
+    } catch {
+      return false
+    }
+  }
+  const imagePath = join(ATTACHMENT_IMAGE_DIR, shard, ref.hash)
+  // Existence alone is not read-proof: a wrong or damaged object under the
+  // right name would make an imported history fail on its next turn. The read
+  // path resolves images first, so a damaged image object is never readable.
+  if (existsSync(imagePath)) return readable(imagePath)
   const aliasDir = join(ATTACHMENT_ALIAS_DIR, shard, ref.hash)
   if (typeof ref.name === 'string' && ref.name !== '') {
-    return existsSync(join(aliasDir, ref.name))
+    const aliasPath = join(aliasDir, ref.name)
+    if (!existsSync(aliasPath)) return false
+    return readable(aliasPath)
   }
   try {
-    return readdirSync(aliasDir, { withFileTypes: true }).some((child) => child.isFile())
+    return readdirSync(aliasDir, { withFileTypes: true })
+      .filter((child) => child.isFile())
+      .some((child) => readable(join(aliasDir, child.name)))
   } catch {
     return false
   }
@@ -2973,6 +2994,7 @@ function readZipDirectoryFromFile(fd, size) {
       throw new Error('ZIP 目录损坏')
     }
     const method = central.readUInt16LE(cursor + 10)
+    const crc = central.readUInt32LE(cursor + 16)
     const compressedSize = central.readUInt32LE(cursor + 20)
     const uncompressedSize = central.readUInt32LE(cursor + 24)
     const nameLength = central.readUInt16LE(cursor + 28)
@@ -2981,7 +3003,7 @@ function readZipDirectoryFromFile(fd, size) {
     const localOffset = central.readUInt32LE(cursor + 42)
     const name = central.toString('utf8', cursor + 46, cursor + 46 + nameLength)
     cursor += 46 + nameLength + extraLength + commentLength
-    entries.push({ name, method, compressedSize, uncompressedSize, localOffset })
+    entries.push({ name, method, crc32: crc, compressedSize, uncompressedSize, localOffset })
   }
   return entries
 }
@@ -3005,11 +3027,12 @@ function readZipMemberFromFile(fd, entry, maxBytes = 4 * 1024 * 1024) {
   const dataStart = entry.localOffset + 30 + nameLength + extraLength
   if (entry.compressedSize > maxBytes) throw new Error('包内文件过大')
   const raw = readFileRange(fd, dataStart, entry.compressedSize)
-  if (entry.method === 0) return raw
-  if (entry.method === 8) {
+  let data
+  if (entry.method === 0) {
+    data = raw
+  } else if (entry.method === 8) {
     // The declared size is not trusted; cap the inflater at maxBytes so the
     // limit holds before the bytes are allocated, not only after.
-    let data
     try {
       data = inflateRawSync(raw, { maxOutputLength: maxBytes })
     } catch (error) {
@@ -3019,9 +3042,13 @@ function readZipMemberFromFile(fd, entry, maxBytes = 4 * 1024 * 1024) {
       throw error
     }
     if (data.length > maxBytes) throw new Error('包内文件过大')
-    return data
+  } else {
+    throw new Error(`不支持的 ZIP 压缩方式：${entry.method}`)
   }
-  throw new Error(`不支持的 ZIP 压缩方式：${entry.method}`)
+  if (typeof entry.crc32 === 'number' && crc32(data) !== entry.crc32) {
+    throw new Error(`包内文件 CRC 校验失败：${entry.name}`)
+  }
+  return data
 }
 
 /**
@@ -3412,9 +3439,17 @@ async function importPackage(ctx, rawPath, rawMapping, options = {}) {
   const degradeMissing = options.degradeMissingAttachments !== false
   const attachmentRefs = collectPackageAttachmentRefs(bySession)
   const restoredAttachments = restorePackageAttachments(attachments, attachmentRefs)
+  // A write that failed must count as missing even when an old file of the same
+  // name is still present: isAttachmentReadable verifies content now, but a
+  // partial failure (for example only the alias could not be rebuilt) already
+  // names the digest here, so the reference is degraded instead of silently
+  // pointing at unusable bytes.
+  const failedAttachmentHashes = new Set(
+    Array.isArray(restoredAttachments.failedHashes) ? restoredAttachments.failedHashes : [],
+  )
   const missingAttachmentHashes = new Set()
   for (const ref of attachmentRefs.values()) {
-    if (!isAttachmentReadable(ref)) missingAttachmentHashes.add(ref.hash)
+    if (failedAttachmentHashes.has(ref.hash) || !isAttachmentReadable(ref)) missingAttachmentHashes.add(ref.hash)
   }
   const importWarnings = []
   if (restoredAttachments.failed > 0) {
@@ -3702,31 +3737,36 @@ function sameFileContent(filePath, data) {
  * Restore the attachment objects one package carries into the local store.
  *
  * @param {Array<{ segments: string[], data: Buffer }>} entries attachment members.
- * @returns {{ restored: number, skipped: number, failed: number, bytes: number }} counters.
+ * @returns {{ restored: number, skipped: number, failed: number, bytes: number, failedHashes: string[] }} counters; failedHashes are digests whose bytes could not be made readable.
  */
 function restorePackageAttachments(entries, refs = null) {
-  const counters = { restored: 0, skipped: 0, failed: 0, bytes: 0 }
+  const counters = { restored: 0, skipped: 0, failed: 0, bytes: 0, failedHashes: [] }
+  const failedHashes = new Set()
+  const noteFailure = (hash) => {
+    counters.failed += 1
+    if (typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)) failedHashes.add(hash)
+  }
   if (Array.isArray(entries) && entries.length > 0) {
     for (const entry of entries) {
-      const target = resolve(join(ATTACHMENTS_ROOT, ...entry.segments))
-      if (!isInsideRoot(pathKey(target), pathKey(ATTACHMENTS_ROOT))) {
-        counters.failed += 1
-        continue
-      }
       // A package is untrusted input: the object name is its SHA-256, so the
       // bytes are verified before they may enter the content-addressed store.
       // Every object is hashed in full here; the delete path streams large files in chunks.
       const expected = expectedAttachmentDigest(entry.segments)
+      const target = resolve(join(ATTACHMENTS_ROOT, ...entry.segments))
+      if (!isInsideRoot(pathKey(target), pathKey(ATTACHMENTS_ROOT))) {
+        noteFailure(expected)
+        continue
+      }
       if (expected === null) {
         // A member this importer cannot name a digest for cannot be verified,
         // so it is refused instead of written as-is.
-        counters.failed += 1
+        noteFailure(null)
         trace('import', 'attach-layout-unknown', `path=${entry.segments.join('/').slice(0, 80)}`)
         continue
       }
       const actual = createHash('sha256').update(entry.data).digest('hex')
       if (actual !== expected) {
-        counters.failed += 1
+        noteFailure(expected)
         trace('import', 'attach-digest-mismatch', `path=${entry.segments.join('/').slice(0, 80)} expected=${expected.slice(0, 12)} actual=${actual.slice(0, 12)}`)
         continue
       }
@@ -3735,12 +3775,20 @@ function restorePackageAttachments(entries, refs = null) {
           counters.skipped += 1
           continue
         }
+        if (existsSync(target)) {
+          // The name matches but the local bytes differ (a damaged or stale
+          // object). Clear the read-only bit DSH puts on store files so the
+          // verified bytes can replace them; otherwise Windows refuses the
+          // write and the corrupt object stays "readable" by existence.
+          clearReadOnly(target)
+        }
         mkdirSync(dirname(target), { recursive: true })
         writeFileSync(target, entry.data)
         counters.restored += 1
         counters.bytes += entry.data.length
-      } catch {
-        counters.failed += 1
+      } catch (error) {
+        noteFailure(expected)
+        trace('import', 'attach-write-fail', `hash=${expected.slice(0, 12)} ${describeError(error)}`)
       }
     }
   }
@@ -3761,37 +3809,44 @@ function restorePackageAttachments(entries, refs = null) {
       // no longer match the digest the name promises.
       try {
         if (hashFileSha256(objectPath) !== ref.hash) {
-          counters.failed += 1
+          noteFailure(ref.hash)
           trace('import', 'attach-object-corrupt', `hash=${ref.hash.slice(0, 12)}`)
           continue
         }
       } catch {
-        counters.failed += 1
+        noteFailure(ref.hash)
         continue
       }
       const name = recorded === null ? 'file' : safeAttachmentName(recorded)
       if (name === null) {
-        counters.failed += 1
+        noteFailure(ref.hash)
         trace('import', 'attach-alias-rejected', `hash=${ref.hash.slice(0, 12)} name=${recorded.slice(0, 40)}`)
         continue
       }
       const aliasPath = join(ATTACHMENT_ALIAS_DIR, shard, ref.hash, name)
       if (!isInsideRoot(pathKey(resolve(aliasPath)), pathKey(ATTACHMENT_ALIAS_DIR))) {
-        counters.failed += 1
+        noteFailure(ref.hash)
         trace('import', 'attach-alias-rejected', `hash=${ref.hash.slice(0, 12)} outside-root`)
         continue
       }
       try {
         mkdirSync(dirname(aliasPath), { recursive: true })
         const size = statSync(objectPath).size
+        if (existsSync(aliasPath)) {
+          // A damaged alias under the right name must be replaced by a fresh
+          // copy of the canonical object; clear the read-only bit first.
+          clearReadOnly(aliasPath)
+        }
         copyFileSync(objectPath, aliasPath)
         counters.restored += 1
         counters.bytes += size
-      } catch {
-        counters.failed += 1
+      } catch (error) {
+        noteFailure(ref.hash)
+        trace('import', 'attach-alias-write-fail', `hash=${ref.hash.slice(0, 12)} ${describeError(error)}`)
       }
     }
   }
+  counters.failedHashes = [...failedHashes]
   return counters
 }
 
@@ -4889,18 +4944,29 @@ function writeAttachmentIndexCache(sessions) {
  * Signature one session log set: a name/mtime/size list that changes on append.
  *
  * @param {string} sessionDir session directory.
- * @returns {string | null} signature, empty for "no log yet", or null when stat fails.
+ * @returns {string | null} signature, empty for "no log yet", or null when the directory cannot be read or a log cannot be statted.
  */
 function sessionLogSignature(sessionDir) {
+  // listSessionLogFiles treats an unreadable directory like an empty one; that
+  // distinction matters here: an unreadable directory must never be cached as
+  // "no log yet" (a later read failure could then hit an empty cached entry and
+  // skip the real scan without marking the index incomplete).
+  try {
+    readdirSync(sessionDir, { withFileTypes: true })
+  } catch {
+    return null
+  }
   const logs = listSessionLogFiles(sessionDir)
-  // An empty string means "no log to cache"; null is reserved for a stat
+  // An empty string means "no log to cache"; null is reserved for a read/stat
   // failure, which must mark the index incomplete instead.
   if (logs.length === 0) return ''
   const parts = []
   try {
     for (const logPath of logs) {
       const stats = statSync(logPath)
-      parts.push(`${basename(logPath)}:${Math.round(stats.mtimeMs)}:${stats.size}`)
+      // Exact millisecond fractions plus ctime: rounding to whole milliseconds
+      // could let a quick rewrite keep the old signature and reuse stale refs.
+      parts.push(`${basename(logPath)}:${stats.mtimeMs}:${stats.ctimeMs}:${stats.size}`)
     }
   } catch {
     return null
@@ -5053,17 +5119,28 @@ function deleteAttachmentObject(hash) {
   const shard = hash.slice(0, 2)
   // `deleted` / `failed` count digests, so the dialog and the preflight agree;
   // `deletedPaths` / `failedPaths` keep the per-path detail for diagnostics.
-  const counters = { deleted: 0, bytes: 0, failed: 0, deletedPaths: 0, failedPaths: 0, errorCodes: {} }
+  const counters = {
+    deleted: 0,
+    bytes: 0,
+    failed: 0,
+    partial: 0,
+    deletedPaths: 0,
+    failedPaths: 0,
+    errorCodes: {},
+  }
   const noteFailure = (code) => {
     counters.failedPaths += 1
     const key = typeof code === 'string' && code !== '' ? code : 'unknown'
     counters.errorCodes[key] = (counters.errorCodes[key] ?? 0) + 1
   }
   const outcome = () => {
-    // A digest is deleted only when everything that existed is gone; a partial
-    // removal is reported as failed rather than as a successful deletion.
+    // A digest is fully deleted only when everything that existed is gone. A
+    // removal that already unlinked one path and failed on another is counted
+    // as failed AND partial: reporting it as "nothing happened" hid the fact
+    // that the remaining paths (an alias, say) can still be cleaned later.
     counters.deleted = counters.deletedPaths > 0 && counters.failedPaths === 0 ? 1 : 0
     counters.failed = counters.failedPaths > 0 ? 1 : 0
+    counters.partial = counters.deletedPaths > 0 && counters.failedPaths > 0 ? 1 : 0
     return counters
   }
   const verified = (filePath) => {
@@ -5156,16 +5233,30 @@ function deleteAttachmentObject(hash) {
  * Decide which attachments a permanent delete may remove.
  *
  * @param {Array<{ sessionId: string, refs: Map<string, object> }>} sessions sessions being deleted.
+ * @param {{ incomplete?: number, rootUnreadable?: boolean } | null} [entryHealth] completeness of reading the deleted sessions' own logs.
  * @returns {{ deletable: object[], shared: object[], referenced: number }} plan.
  */
-function planAttachmentCleanup(sessions) {
+function planAttachmentCleanup(sessions, entryHealth = null) {
   const merged = new Map()
   const ids = new Set()
   for (const session of sessions) {
     if (typeof session.sessionId === 'string' && session.sessionId !== '') ids.add(session.sessionId)
     for (const [hash, meta] of session.refs) if (!merged.has(hash)) merged.set(hash, meta)
   }
-  if (merged.size === 0) return { deletable: [], shared: [], referenced: 0, indexIncomplete: false, keptUnverified: 0 }
+  // The logs of the sessions being deleted were read by the caller; when such a
+  // read is incomplete its references are unknown, so the whole plan has to
+  // stand down just like an incomplete survivor index.
+  const incomingIncomplete = entryHealth !== null && typeof entryHealth === 'object'
+    && ((Number(entryHealth.incomplete) || 0) > 0 || entryHealth.rootUnreadable === true)
+  if (merged.size === 0) {
+    return {
+      deletable: [],
+      shared: [],
+      referenced: 0,
+      indexIncomplete: incomingIncomplete,
+      keptUnverified: 0,
+    }
+  }
   // A scan that could not read every surviving session cannot prove an object
   // is unused, so its result is reported separately instead of deleting.
   const health = { incomplete: 0, rootUnreadable: false }
@@ -5177,12 +5268,13 @@ function planAttachmentCleanup(sessions) {
     if (others !== undefined && others.size > 0) shared.push({ hash, meta, owners: [...others] })
     else deletable.push({ hash, meta })
   }
-  const indexIncomplete = health.incomplete > 0 || health.rootUnreadable === true
+  const indexIncomplete = health.incomplete > 0 || health.rootUnreadable === true || incomingIncomplete
   if (indexIncomplete) {
     trace(
       'purge',
       'attach-index-incomplete',
-      `incomplete=${health.incomplete} rootUnreadable=${health.rootUnreadable === true} kept=${deletable.length}`,
+      `incomplete=${health.incomplete} rootUnreadable=${health.rootUnreadable === true} `
+        + `entriesIncomplete=${incomingIncomplete} kept=${deletable.length}`,
     )
     return { deletable: [], shared, referenced: merged.size, indexIncomplete: true, keptUnverified: deletable.length }
   }
@@ -5211,12 +5303,15 @@ function runAttachmentCleanup(plan) {
     keptUnverified: Number(plan.keptUnverified) || 0,
     deletedPaths: 0,
     failedPaths: 0,
+    // Digests counted in failed whose some paths were already removed.
+    partial: 0,
   }
   for (const item of plan.deletable) {
     const outcome = deleteAttachmentObject(item.hash)
     counters.deleted += outcome.deleted
     counters.bytes += outcome.bytes
     counters.failed += outcome.failed
+    counters.partial += Number(outcome.partial) || 0
     counters.deletedPaths += Number(outcome.deletedPaths) || 0
     counters.failedPaths += Number(outcome.failedPaths) || 0
     for (const [code, times] of Object.entries(outcome.errorCodes ?? {})) {
@@ -5237,10 +5332,21 @@ function runAttachmentCleanup(plan) {
 /**
  * Enumerate every digest the attachment store holds, with its paths and size.
  *
+ * A missing store directory is a valid empty store. Any other read failure
+ * (permissions, a file where a directory belongs, I/O) makes the result
+ * unreliable and is counted in `health.incomplete` so callers never report
+ * "no orphan" from a partial listing.
+ *
+ * @param {{ incomplete?: number } | null} [health] completeness counter filled during the walk.
  * @returns {Map<string, { bytes: number, paths: string[] }>} inventory keyed by digest.
  */
-function enumerateAttachmentStore() {
+function enumerateAttachmentStore(health = null) {
   const inventory = new Map()
+  const markIncomplete = (reason) => {
+    if (health !== null && typeof health === 'object') health.incomplete = (health.incomplete ?? 0) + 1
+    trace('orphans', 'inventory-incomplete', reason)
+  }
+  const isMissing = (error) => Boolean(error && error.code === 'ENOENT')
   const add = (hash, path, bytes) => {
     if (!/^[a-f0-9]{64}$/.test(hash)) return
     const known = inventory.get(hash) ?? { bytes: 0, paths: [] }
@@ -5252,22 +5358,26 @@ function enumerateAttachmentStore() {
     let shards = []
     try {
       shards = readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory())
-    } catch {
+    } catch (error) {
+      if (!isMissing(error)) markIncomplete(`unreadable ${basename(dir)}`)
       return
     }
     for (const shard of shards) {
       let files = []
       try {
         files = readdirSync(join(dir, shard.name), { withFileTypes: true }).filter((entry) => entry.isFile())
-      } catch {
+      } catch (error) {
+        if (!isMissing(error)) markIncomplete(`unreadable ${basename(dir)}/${shard.name}`)
         continue
       }
       for (const file of files) {
         const path = join(dir, shard.name, file.name)
         try {
           add(file.name, path, statSync(path).size)
-        } catch {
+        } catch (error) {
+          if (isMissing(error)) continue
           add(file.name, path, 0)
+          markIncomplete(`stat ${basename(dir)}/${shard.name}/${file.name}`)
         }
       }
     }
@@ -5277,7 +5387,8 @@ function enumerateAttachmentStore() {
   let shards = []
   try {
     shards = readdirSync(ATTACHMENT_ALIAS_DIR, { withFileTypes: true }).filter((entry) => entry.isDirectory())
-  } catch {
+  } catch (error) {
+    if (!isMissing(error)) markIncomplete(`unreadable ${basename(ATTACHMENT_ALIAS_DIR)}`)
     shards = []
   }
   for (const shard of shards) {
@@ -5285,7 +5396,8 @@ function enumerateAttachmentStore() {
     try {
       digests = readdirSync(join(ATTACHMENT_ALIAS_DIR, shard.name), { withFileTypes: true })
         .filter((entry) => entry.isDirectory())
-    } catch {
+    } catch (error) {
+      if (!isMissing(error)) markIncomplete(`unreadable ${basename(ATTACHMENT_ALIAS_DIR)}/${shard.name}`)
       continue
     }
     for (const digest of digests) {
@@ -5293,15 +5405,18 @@ function enumerateAttachmentStore() {
       let files = []
       try {
         files = readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isFile())
-      } catch {
+      } catch (error) {
+        if (!isMissing(error)) markIncomplete(`unreadable ${basename(ATTACHMENT_ALIAS_DIR)}/${shard.name}/${digest.name}`)
         continue
       }
       for (const file of files) {
         const path = join(dir, file.name)
         try {
           add(digest.name, path, statSync(path).size)
-        } catch {
+        } catch (error) {
+          if (isMissing(error)) continue
           add(digest.name, path, 0)
+          markIncomplete(`stat ${basename(ATTACHMENT_ALIAS_DIR)}/${shard.name}/${digest.name}/${file.name}`)
         }
       }
     }
@@ -5358,15 +5473,25 @@ function verifyAttachmentDigest(hash, paths) {
 /**
  * Read-only orphan report: digests nothing references any more.
  *
+ * @param {{ verifyLimit?: number, verifyBytesLimit?: number }} [options] verification budget overrides (used by tests).
  * @returns {object} inventory totals plus the verified candidate list.
  */
-function buildOrphanReport() {
+function buildOrphanReport(options = {}) {
+  const verifyLimit = Number(options.verifyLimit) > 0 ? Number(options.verifyLimit) : ORPHAN_VERIFY_LIMIT
+  const verifyBytesLimit = Number(options.verifyBytesLimit) > 0
+    ? Number(options.verifyBytesLimit)
+    : ORPHAN_VERIFY_BYTES_LIMIT
   const health = { incomplete: 0, rootUnreadable: false }
   const owners = buildAttachmentOwners(new Set(), health)
-  const inventory = enumerateAttachmentStore()
-  const indexIncomplete = health.incomplete > 0 || health.rootUnreadable === true
+  // An unreadable store directory makes the inventory unreliable: report it
+  // as incomplete instead of pretending an empty-looking walk means "no orphan".
+  const inventoryHealth = { incomplete: 0 }
+  const inventory = enumerateAttachmentStore(inventoryHealth)
+  const inventoryIncomplete = (Number(inventoryHealth.incomplete) || 0) > 0
+  const indexIncomplete = health.incomplete > 0 || health.rootUnreadable === true || inventoryIncomplete
   const candidates = []
-  let bytes = 0
+  let totalBytes = 0
+  let verifiedBytes = 0
   let verifiedCount = 0
   let unverifiedCount = 0
   let deferredCount = 0
@@ -5378,13 +5503,27 @@ function buildOrphanReport() {
     .map(([hash, info]) => ({ hash, bytes: info.bytes, paths: info.paths }))
     .sort((left, right) => right.bytes - left.bytes)
   for (const candidate of orphans) {
+    totalBytes += candidate.bytes
+    if (inventoryIncomplete) {
+      // Hashes would be computed against a listing we already know is partial;
+      // leave the candidates deferred and let the panel stand down.
+      deferredCount += 1
+      candidates.push({ hash: candidate.hash, bytes: candidate.bytes, verified: false, deferred: true })
+      continue
+    }
     const attempts = verifiedCount + unverifiedCount
     // Verification is the expensive half; the first batch is bounded so one
     // click cannot hash an unbounded library. The byte budget only applies
     // after the first attempt: a single object bigger than the whole budget
     // would otherwise be deferred forever and never become deletable.
-    const overCount = attempts >= ORPHAN_VERIFY_LIMIT
-    const overBytes = attempts > 0 && hashedBytes + candidate.bytes > ORPHAN_VERIFY_BYTES_LIMIT
+    //
+    // The budget only stops the scan once at least one candidate passed: when
+    // every attempt so far failed, stopping would retry the same failing head
+    // on every click and leave everything behind it deferred for good. Keep
+    // scanning until a verifiable candidate is found or the list ends.
+    const overCount = attempts >= verifyLimit && verifiedCount > 0
+    const overBytes = attempts > 0 && verifiedCount > 0
+      && hashedBytes + candidate.bytes > verifyBytesLimit
     if (overCount || overBytes) {
       deferredCount += 1
       candidates.push({ hash: candidate.hash, bytes: candidate.bytes, verified: false, deferred: true })
@@ -5394,7 +5533,7 @@ function buildOrphanReport() {
     hashedBytes += candidate.bytes
     if (verified) {
       verifiedCount += 1
-      bytes += candidate.bytes
+      verifiedBytes += candidate.bytes
     } else {
       unverifiedCount += 1
     }
@@ -5405,7 +5544,11 @@ function buildOrphanReport() {
     total: inventory.size,
     referenced: owners.size,
     orphanCount: candidates.length,
-    orphanBytes: bytes,
+    // Every unreferenced digest's bytes; verifiedBytes is the part that can be
+    // deleted right now (the panel shows both so the totals are not understated
+    // when some candidates failed verification or stayed deferred).
+    orphanBytes: totalBytes,
+    verifiedBytes,
     // Candidates the preflight could hash successfully; the panel and the
     // cleanup both use this count rather than re-deriving it from the slice.
     verifiedCount,
@@ -5414,6 +5557,7 @@ function buildOrphanReport() {
     // is cleaned the panel reloads and verifies the next one.
     deferredCount,
     indexIncomplete,
+    inventoryIncomplete,
     candidates: candidates.slice(0, 500),
     truncated: candidates.length > 500,
   }
@@ -5436,12 +5580,16 @@ function cleanupOrphans(rawHashes) {
     requested: wanted.length,
     deleted: 0,
     deletedPaths: 0,
+    failedPaths: 0,
     bytes: 0,
     failed: 0,
+    // Failed removals where at least one path was already deleted.
+    partial: 0,
     skippedShared: 0,
     skippedUnverified: 0,
     missing: 0,
     indexIncomplete: false,
+    inventoryIncomplete: false,
     errorCodes: {},
   }
   if (wanted.length === 0) return counters
@@ -5451,7 +5599,15 @@ function cleanupOrphans(rawHashes) {
     counters.indexIncomplete = true
     return counters
   }
-  const inventory = enumerateAttachmentStore()
+  const inventoryHealth = { incomplete: 0 }
+  const inventory = enumerateAttachmentStore(inventoryHealth)
+  if ((Number(inventoryHealth.incomplete) || 0) > 0) {
+    // The store could not be listed completely; a digest that looks gone may
+    // still have paths we did not see. Refuse the whole batch.
+    counters.indexIncomplete = true
+    counters.inventoryIncomplete = true
+    return counters
+  }
   for (const hash of wanted) {
     if (owners.has(hash)) {
       counters.skippedShared += 1
@@ -5476,8 +5632,10 @@ function cleanupOrphans(rawHashes) {
     }
     counters.deleted += outcome.deleted
     counters.deletedPaths += Number(outcome.deletedPaths) || 0
+    counters.failedPaths += Number(outcome.failedPaths) || 0
     counters.bytes += outcome.bytes
     counters.failed += outcome.failed
+    counters.partial += Number(outcome.partial) || 0
     for (const [code, times] of Object.entries(outcome.errorCodes ?? {})) {
       counters.errorCodes[code] = (counters.errorCodes[code] ?? 0) + times
     }
@@ -5487,8 +5645,11 @@ function cleanupOrphans(rawHashes) {
     action: 'orphan-cleanup',
     requested: counters.requested,
     deleted: counters.deleted,
+    deletedPaths: counters.deletedPaths,
+    failedPaths: counters.failedPaths,
     bytes: counters.bytes,
     failed: counters.failed,
+    partial: counters.partial,
     skippedShared: counters.skippedShared,
     skippedUnverified: counters.skippedUnverified,
     // Keep the deleted digests for after-the-fact inspection, bounded so one
@@ -5507,21 +5668,29 @@ function cleanupOrphans(rawHashes) {
  * @returns {object} per-entry and total counters plus the shared references.
  */
 function buildPurgeAttachmentReport(rawNames) {
-  const entries = readTrashEntries()
+  // An unreadable bin root means the requested entry names cannot even be
+  // resolved; the preview must then say "incomplete" instead of "0 attachments
+  // to delete" (the real purge fails closed with "entry not found").
+  const trashHealth = { incomplete: 0, rootUnreadable: false }
+  const entries = readTrashEntries(trashHealth)
   const byName = new Map(entries.map((entry) => [entry.entryName, entry]))
   const requested = (Array.isArray(rawNames) ? rawNames : [])
     .filter((name) => typeof name === 'string' && byName.has(name))
+  // Reading the to-be-deleted logs can be incomplete too (damaged frame or bad
+  // JSONL line); then the counts below cannot be trusted and the dialog must
+  // promise no attachment deletion.
+  const entryHealth = { incomplete: 0, rootUnreadable: false }
   const sessions = requested.map((name) => {
     const entry = byName.get(name)
     const sessionDir = join(TRASH_ROOT, entry.entryName, 'session')
-    const refs = existsSync(sessionDir) ? collectSessionAttachmentRefs(sessionDir) : new Map()
+    const refs = existsSync(sessionDir) ? collectSessionAttachmentRefs(sessionDir, entryHealth) : new Map()
     return {
       entryName: entry.entryName,
       sessionId: typeof entry.sessionId === 'string' ? entry.sessionId : '',
       refs,
     }
   })
-  const plan = planAttachmentCleanup(sessions)
+  const plan = planAttachmentCleanup(sessions, entryHealth)
   const bytesOf = (items) => items.reduce((sum, item) => sum + (Number(item.meta.bytes) || 0), 0)
   return {
     totals: {
@@ -5532,7 +5701,9 @@ function buildPurgeAttachmentReport(rawNames) {
       shared: plan.shared.length,
       sharedBytes: bytesOf(plan.shared),
       // The dialog must not promise a deletion the cleanup will refuse to run.
-      indexIncomplete: plan.indexIncomplete === true,
+      indexIncomplete: plan.indexIncomplete === true
+        || (Number(trashHealth.incomplete) || 0) > 0
+        || trashHealth.rootUnreadable === true,
       keptUnverified: Number(plan.keptUnverified) || 0,
     },
     entries: sessions.map((session) => ({
@@ -5571,6 +5742,9 @@ async function purgeTrashEntries(rawNames) {
   // References of every entry actually purged in this call, read before its
   // directory is removed and used to plan the attachment cleanup afterwards.
   const purgeSessions = []
+  // Completeness of reading those logs; an incomplete read keeps every
+  // attachment (the plan refuses to delete).
+  const purgeHealth = { incomplete: 0, rootUnreadable: false }
 
   for (const rawName of Array.isArray(rawNames) ? rawNames : []) {
     if (typeof rawName === 'string' && rawName.startsWith('pending:')) {
@@ -5610,7 +5784,7 @@ async function purgeTrashEntries(rawNames) {
       // Read the references before the directory disappears: the owner index is
       // built afterwards, so a concurrently appended log cannot hide an owner.
       const sessionDir = join(entryDir, 'session')
-      const refs = existsSync(sessionDir) ? collectSessionAttachmentRefs(sessionDir) : new Map()
+      const refs = existsSync(sessionDir) ? collectSessionAttachmentRefs(sessionDir, purgeHealth) : new Map()
       rmSync(entryDir, { recursive: true, force: true })
       appendOperation({
         action: 'purge',
@@ -5645,7 +5819,7 @@ async function purgeTrashEntries(rawNames) {
   if (purged.length > 0) {
     // Only attachments no other session (or restorable bin entry) references are
     // removed; the shared ones stay and are reported back to the caller.
-    attachments = runAttachmentCleanup(planAttachmentCleanup(purgeSessions))
+    attachments = runAttachmentCleanup(planAttachmentCleanup(purgeSessions, purgeHealth))
     appendAudit({
       at: new Date().toISOString(),
       action: 'purge',
@@ -6091,6 +6265,9 @@ async function flushPendingTrash(ctx) {
   // References of every session this flush destroys, read before its directory
   // disappears and used for the shared-attachment check afterwards.
   const purgeSessions = []
+  // Completeness of reading the destroyed logs; an incomplete read keeps the
+  // attachments instead of deleting on partial knowledge.
+  const purgeHealth = { incomplete: 0, rootUnreadable: false }
   for (const id of ids) {
     const record = items[id] && typeof items[id] === 'object' ? items[id] : {}
     try {
@@ -6116,7 +6293,7 @@ async function flushPendingTrash(ctx) {
       // trash entry: the guard above proved no Agent is live for it, and the
       // durable audit records it.
       if (record.purge === true) {
-        const refs = collectSessionAttachmentRefs(dir)
+        const refs = collectSessionAttachmentRefs(dir, purgeHealth)
         const sizeBytes = dirSize(dir)
         rmSync(dir, { recursive: true, force: true })
         await detachFromWorkspaces(registry, id)
@@ -6263,7 +6440,7 @@ async function flushPendingTrash(ctx) {
   }
   if (purgeSessions.length > 0) {
     // Same rule as the interactive purge: shared attachments stay on disk.
-    const attachments = runAttachmentCleanup(planAttachmentCleanup(purgeSessions))
+    const attachments = runAttachmentCleanup(planAttachmentCleanup(purgeSessions, purgeHealth))
     appendAudit({
       at: new Date().toISOString(),
       action: 'purge-attachments',
@@ -6690,5 +6867,8 @@ export const __test = process.env.DSH_SESSIONS_LIBRARY_TEST === '1'
       readZipEntries,
       peekPackageMeta,
       collectDirectoryEntries,
+      isAttachmentReadable,
+      sessionLogSignature,
+      buildPurgeAttachmentReport,
     }
   : null

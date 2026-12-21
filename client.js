@@ -1634,9 +1634,10 @@ window.__ModuleLoader__.load({
             const missing = Number(payload.missing) || 0
             const skippedShared = Number(payload.skippedShared) || 0
             const skippedUnverified = Number(payload.skippedUnverified) || 0
+            const partial = Number(payload.partial) || 0
             setOrphanNotice(
               `已删除 ${deleted} 个孤立附件（${(bytes / 1048576).toFixed(2)} MB）`
-                + `${failed > 0 ? `；${failed} 个删除失败` : ''}`
+                + `${failed > 0 ? `；${failed} 个删除失败${partial > 0 ? `（其中 ${partial} 个仅部分删除，剩余路径可再次清理）` : ''}` : ''}`
                 + `${missing > 0 ? `；${missing} 个在统计后已不存在` : ''}`
                 + `${skippedShared > 0 ? `；${skippedShared} 个已被其他会话引用，已保留` : ''}`
                 + `${skippedUnverified > 0 ? `；${skippedUnverified} 个未通过校验，已保留` : ''}。`,
@@ -2015,6 +2016,9 @@ window.__ModuleLoader__.load({
             // its own field, keeps both switches untouched and blocks the
             // export until it is retried.
             preflightError: null,
+            // True while a (re)count is on the wire; 开始导出 stays disabled until
+            // the fresh preview replaces whatever was shown before.
+            preflightPending: true,
             // Whether the user flipped a switch by hand. Only an untouched
             // switch follows a new preview's default, so an exclusion change
             // cannot re-arm a choice the user just turned off.
@@ -2038,6 +2042,11 @@ window.__ModuleLoader__.load({
           // Two quick refreshes can resolve out of order; only the newest request
           // may write the dialog, otherwise stale counts overwrite fresh ones.
           const token = ++exportPreflightToken.current
+          // Mark the preview stale at once: the dialog must not let 开始导出 run
+          // against a previous (possibly failed) preview while this is in flight.
+          setExportDialog((current) => (current && current.phase === 'choose'
+            ? { ...current, preflightPending: true }
+            : current))
           let workspaceResult = null
           let preflightError = null
           try {
@@ -2068,6 +2077,7 @@ window.__ModuleLoader__.load({
                   workspaceInfo: { failed: true },
                   attachmentInfo: { failed: true },
                   preflightError,
+                  preflightPending: false,
                 }
               : current))
             return
@@ -2102,6 +2112,7 @@ window.__ModuleLoader__.load({
               workspaceInfo,
               attachmentInfo,
               preflightError: null,
+              preflightPending: false,
             }
             // Defaults only fill an untouched switch. Re-running the preview
             // (after an exclusion change, say) must not re-check what the user
@@ -2236,7 +2247,10 @@ window.__ModuleLoader__.load({
          */
         function refreshExcludePreview() {
           const ids = selectedVisibleIds()
-          if (ids.length === 0) return
+          if (ids.length === 0) {
+            setExportDialog((current) => (current ? { ...current, preflightPending: false } : current))
+            return
+          }
           const currentPaths = exportDialog && Array.isArray(exportDialog.excludePaths)
             ? exportDialog.excludePaths
             : []
@@ -2287,6 +2301,14 @@ window.__ModuleLoader__.load({
         async function beginExport(createDir = false) {
           const ids = selectedVisibleIds()
           if (ids.length === 0) return
+          // A preview that is still being recounted is not a usable preview:
+          // the counts on screen may belong to a failed or older run.
+          if (exportDialog !== null && exportDialog.preflightPending === true) {
+            setExportDialog((current) => (current
+              ? { ...current, error: '正在重新统计工作区文件与会话附件，请稍候再导出。' }
+              : current))
+            return
+          }
           // A failed preflight cannot answer "are there attachments": the old
           // code reported zero, sent `includeAttachments:false` and quietly
           // dropped every attachment from the package. Refuse the export and
@@ -2309,6 +2331,7 @@ window.__ModuleLoader__.load({
           const includeWorkspaceFiles = exportDialog !== null
             && exportDialog.includeWorkspaceFiles === true
             && previewInfo !== null
+            && previewInfo.failed !== true
             && (Number(previewInfo.count) || 0) > 0
           // The Host defaults the attachment switch to on, so only an explicit
           // opt-out is transmitted.
@@ -3280,7 +3303,7 @@ window.__ModuleLoader__.load({
             nodes.push(h(
               'div',
               { className: 'sl-note', 'data-tone': 'caution', key: 'orphan-incomplete' },
-              '附件索引不完整（有会话日志无法完整读取），为避免误删，本次不能清理孤立附件；修复或删除损坏的会话后再试。',
+              '附件索引不完整（有会话日志无法完整读取，或附件库无法完整枚举），为避免误删，本次不能清理孤立附件；修复或删除损坏的会话后再试。',
             ))
           }
           if (orphanReport !== null && orphanReport.indexIncomplete !== true) {
@@ -3292,7 +3315,7 @@ window.__ModuleLoader__.load({
                 null,
                 Number(orphanReport.orphanCount) > 0
                   ? `发现 ${orphanReport.orphanCount} 个无引用附件（${(Number(orphanReport.orphanBytes) / 1048576).toFixed(2)} MB），`
-                    + `其中 ${Number(orphanReport.verifiedCount) || 0} 个已通过校验，可清理`
+                    + `其中 ${Number(orphanReport.verifiedCount) || 0} 个已通过校验（${((orphanReport.verifiedBytes === undefined ? Number(orphanReport.orphanBytes) || 0 : Number(orphanReport.verifiedBytes) || 0) / 1048576).toFixed(2)} MB），可清理`
                     + `${Number(orphanReport.unverifiedCount) > 0 ? `；${orphanReport.unverifiedCount} 个未通过校验，将保留` : ''}`
                     + `${Number(orphanReport.deferredCount) > 0 ? `；${orphanReport.deferredCount} 个本次未校验，清理后会自动校验下一批` : ''}。`
                   : '没有发现无引用附件。',
@@ -3772,7 +3795,9 @@ window.__ModuleLoader__.load({
                       + `${Number(purgeAttachments.keptShared) > 0
                         ? `；保留 ${purgeAttachments.keptShared} 个被其他会话使用的附件`
                         : ''}`
-                      + `${Number(purgeAttachments.failed) > 0 ? `；${purgeAttachments.failed} 个未能删除` : ''}`
+                      + `${Number(purgeAttachments.failed) > 0
+                        ? `；${purgeAttachments.failed} 个未能完全删除${Number(purgeAttachments.partial) > 0 ? `（其中 ${purgeAttachments.partial} 个仅部分删除）` : ''}`
+                        : ''}`
                       + `${Number(purgeAttachments.missing) > 0
                         ? `；${purgeAttachments.missing} 个对象在本机已不存在`
                         : ''}`
@@ -3782,7 +3807,9 @@ window.__ModuleLoader__.load({
                       + `${Number(purgeAttachments.failed) > 0 && purgeAttachments.errorCodes
                         ? `（失败原因：${Object.entries(purgeAttachments.errorCodes)
                           .map(([code, times]) => `${code} × ${times}`)
-                          .join('、')}；文件仍在磁盘上，可稍后重试）`
+                          .join('、')}；${Number(purgeAttachments.partial) > 0
+                            ? '未删完的路径仍在磁盘上，可稍后通过「清理孤立附件」再次清理'
+                            : '文件仍在磁盘上，可稍后重试'}）`
                         : ''}。`,
                   )
                 : null,
@@ -4366,6 +4393,7 @@ window.__ModuleLoader__.load({
             && exportDialog.preflightError !== ''
             ? exportDialog.preflightError
             : null
+          const preflightPending = exportDialog.preflightPending === true
           const workspaceInfoFailed = workspaceInfo !== null && workspaceInfo.failed === true
           // Batch bound: the Host caps one request, so the preview and the
           // finished package only cover the head of the selection. Say so
@@ -4378,15 +4406,17 @@ window.__ModuleLoader__.load({
           const includeWorkspaceFiles = exportDialog.includeWorkspaceFiles === true
             && workspaceInfo !== null
             && (workspaceInfoFailed || workspaceFileCount > 0)
-          const workspaceLabel = workspaceInfo === null
-            ? '正在统计工作区文件…'
-            : workspaceInfoFailed
-              ? '工作区文件统计失败，导出前需要重试统计'
-              : workspaceFileCount === 0
-                ? '所选会话的工作区没有可备份的文件'
-                : `包含工作区文件（该会话工作区目录里的项目文件）：${workspaceFileCount} 个 · ${((Number(workspaceInfo.bytes) || 0) / 1048576).toFixed(2)} MB`
-                  + `${workspaceInfo.truncated ? '（已达上限，部分文件未包含）' : ''}`
-                  + `${Number(workspaceInfo.links) > 0 ? ` · 跳过 ${Number(workspaceInfo.links)} 个链接` : ''}`
+          const workspaceLabel = preflightPending
+            ? '正在重新统计工作区文件…'
+            : workspaceInfo === null
+              ? '正在统计工作区文件…'
+              : workspaceInfoFailed
+                ? '工作区文件统计失败，导出前需要重试统计'
+                : workspaceFileCount === 0
+                  ? '所选会话的工作区没有可备份的文件'
+                  : `包含工作区文件（该会话工作区目录里的项目文件）：${workspaceFileCount} 个 · ${((Number(workspaceInfo.bytes) || 0) / 1048576).toFixed(2)} MB`
+                    + `${workspaceInfo.truncated ? '（已达上限，部分文件未包含）' : ''}`
+                    + `${Number(workspaceInfo.links) > 0 ? ` · 跳过 ${Number(workspaceInfo.links)} 个链接` : ''}`
           // Chat attachments counted by the same preflight request.
           const attachmentInfo = exportDialog.attachmentInfo || null
           const attachmentTotal = attachmentInfo ? Number(attachmentInfo.total) || 0 : 0
@@ -4396,14 +4426,16 @@ window.__ModuleLoader__.load({
           const includeAttachments = exportDialog.includeAttachments === true
             && attachmentInfo !== null
             && (attachmentInfoFailed || attachmentTotal > 0)
-          const attachmentLabel = attachmentInfo === null
-            ? '正在统计会话附件…'
-            : attachmentInfoFailed
-              ? '会话附件统计失败，导出前需要重试统计'
-              : attachmentTotal === 0
-                ? '所选会话没有引用聊天附件'
-                : `包含会话附件（对话里的图片与文件）：${attachmentAvailable} 个 · ${((Number(attachmentInfo.bytes) || 0) / 1048576).toFixed(2)} MB`
-                  + `${attachmentMissing > 0 ? ` · 本机缺失 ${attachmentMissing} 个（无法打包）` : ''}`
+          const attachmentLabel = preflightPending
+            ? '正在重新统计会话附件…'
+            : attachmentInfo === null
+              ? '正在统计会话附件…'
+              : attachmentInfoFailed
+                ? '会话附件统计失败，导出前需要重试统计'
+                : attachmentTotal === 0
+                  ? '所选会话没有引用聊天附件'
+                  : `包含会话附件（对话里的图片与文件）：${attachmentAvailable} 个 · ${((Number(attachmentInfo.bytes) || 0) / 1048576).toFixed(2)} MB`
+                    + `${attachmentMissing > 0 ? ` · 本机缺失 ${attachmentMissing} 个（无法打包）` : ''}`
           // Paths picked in the exclusion browser, and the workspace roots the
           // browser may start from.
           const exportExcludePaths = Array.isArray(exportDialog.excludePaths) ? exportDialog.excludePaths : []
@@ -4424,11 +4456,16 @@ window.__ModuleLoader__.load({
               {
                 key: 'start',
                 className: 'sl-btn',
-                style: { ...actionButtonStyle, opacity: workspaceInfo === null ? 0.55 : 1 },
-                disabled: workspaceInfo === null,
-                title: workspaceInfo === null
-                  ? '正在统计工作区文件…'
-                  : preflightError !== null ? '预检失败，导出前需要重试统计' : undefined,
+                style: {
+                  ...actionButtonStyle,
+                  opacity: workspaceInfo === null || preflightPending || preflightError !== null ? 0.55 : 1,
+                },
+                disabled: workspaceInfo === null || preflightPending || preflightError !== null,
+                title: preflightPending
+                  ? '正在重新统计工作区文件与会话附件…'
+                  : workspaceInfo === null
+                    ? '正在统计工作区文件…'
+                    : preflightError !== null ? '预检失败，导出前需要重试统计' : undefined,
                 onClick: () => beginExport(false),
               },
               '开始导出',
@@ -4442,11 +4479,13 @@ window.__ModuleLoader__.load({
                 style: actionButtonStyle,
                 onClick: () => {
                   // The preview, the exclusion list and both switches survived
-                  // the failure, so this lands on a working chooser again. The
-                  // counts are re-read anyway: an export attempt can take
-                  // minutes, and nobody has checked them since.
+                  // the failure, so this lands on a chooser again — but it is not
+                  // a working preview yet: keep preflightError (and mark the
+                  // recount pending) so 开始导出 stays disabled until fresh
+                  // counts arrive. Clearing it here used to allow an export with
+                  // count 0, silently dropping the workspace files.
                   setExportDialog((current) => (current
-                    ? { ...current, phase: 'choose', error: null, preflightError: null }
+                    ? { ...current, phase: 'choose', error: null, preflightPending: true }
                     : current))
                   refreshExcludePreview()
                 },
@@ -4522,9 +4561,10 @@ window.__ModuleLoader__.load({
                             {
                               className: 'sl-btn',
                               style: { ...actionButtonStyle, marginLeft: 8 },
+                              disabled: preflightPending,
                               onClick: refreshExcludePreview,
                             },
-                            '重试统计',
+                            preflightPending ? '正在统计…' : '重试统计',
                           ),
                         )
                       : null,

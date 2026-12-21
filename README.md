@@ -57,7 +57,7 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 - profile 的 `package.json` 写成 `"dsh-sessions-library": "file:D:/packages/dsh-sessions-library-0.5.0.tgz"`，然后在该 profile 目录执行 `pnpm install`；
 - 若已发布到 npm 或私有源，直接按插件名安装。
 
-各基线的现成包在 `release/v<版本>/`（含 `SHA256SUMS`）：当前最新为 `release/v0.7.7/dsh-sessions-library-0.7.7.tgz`。
+各基线的现成包在 `release/v<版本>/`（含 `SHA256SUMS`）：当前最新为 `release/v0.7.8/dsh-sessions-library-0.7.8.tgz`。
 
 ### 安装完成后的自检
 
@@ -72,7 +72,7 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 
 | 项 | 要求 |
 | --- | --- |
-| DSH | `>=0.2.1-rc.3 <0.4.0-0`（**0.2.1-rc.3** 上验证通过；**0.3.0-rc.2** 上已验证 Host 启动加载、19 条路由与快照自检，客户端界面尚未在该版本实机验证。兼容声明见 `package.json` 的 `dsh.compatibility`） |
+| DSH | `>=0.2.1-rc.3 <0.4.0-0`（**0.2.1-rc.3** 上验证通过；**0.3.0-rc.2** 上已验证 Host 启动加载、19 条路由、快照自检，以及 0.7.7 的「清理孤立附件」确认流程（57 个对象全部清理）；其余客户端界面未逐项实机验证。兼容声明见 `package.json` 的 `dsh.compatibility`） |
 | Node | `^22.19.0 \|\| >=24.0.0`（用到 `zlib` 的 zstd 同步 API） |
 | 平台 | 插件本身跨平台；文中 `mklink` 步骤仅适用于 Windows，其他系统用 `ln -s` |
 | 运行时依赖 | 无第三方包：Host 只用 `node:fs / node:os / node:path / node:zlib`，Client 只用 ModuleLoader 注入的 `react` |
@@ -133,12 +133,12 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 | `client.js` | Client 半：`window.__ModuleLoader__.load` 注册 `sidebar.panellist` 与 `main` 两个界面 |
 | `cordis.patch.yml` | Bundle patch：把本包主入口注册为 Host 插件，`package.json` 的 `dsh.client` 负责加载浏览器半 |
 | `locale/*.json` | 侧边栏条目的多语言标题 |
-| `docs/design.md` | 设计文档（v0.7.7，与当前实现同步） |
+| `docs/design.md` | 设计文档（v0.7.8，与当前实现同步） |
 | `release/v<版本>/` | 各基线的离线包（`.tgz`）与 `SHA256SUMS` |
 
 - 改 Host：必须重启 DSH；改 Client：浏览器强刷（Ctrl+F5）即可。
 - 静态检查：`npm run check`（对 `index.js`、`client.js` 与测试文件做语法检查）。
-- 回归测试：`npm test` 运行 `test/host.test.mjs`（48 项，使用临时 `DSH_HOME`，不触碰真实 `~/.dsh`）；覆盖 Host 逻辑，不含界面自动化。
+- 回归测试：`npm test` 运行 `test/host.test.mjs`（58 项，使用临时 `DSH_HOME`，不触碰真实 `~/.dsh`）；覆盖 Host 逻辑，不含界面自动化。
 - 反馈问题时请附 `~/.dsh/cache/sessions-library/debug.log`。
 
 ## 许可

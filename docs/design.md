@@ -1,8 +1,8 @@
 # 会话库 / 会话迁移插件 设计文档
 
-- 版本：v0.7.7
-- 日期：2026-12-18
-- 状态：已实现并作为基线发布（`v0.7.7`）；2026-12-18 按 0.7.7 实现校对
+- 版本：v0.7.8
+- 日期：2026-12-21
+- 状态：已实现并作为基线发布（`v0.7.8`）；2026-12-21 按 0.7.8 实现校对
 - 工作目录：`C:\Users\ktypc\Desktop\dsh-sessions-migration`
 
 > 本文档描述**当前实现**，不是初始设计草案。早期草案里的 Phase A/B/C 划分、`previewLimit` 等配置项已被实际实现取代。
@@ -263,13 +263,14 @@ attachments/v1/objects|files/…               # 0.5.0 起：会话附件对象�
 | 2026-11-25 | 0.7.5 | 流式 SHA-256、孤儿预检校验预算 |
 | 2026-12-15 | 0.7.6 | 兼容 DSH 0.3.0-rc.2：放宽 engines.dsh 上界并登记 dshReleases（仅声明与文档，无逻辑变更） |
 | 2026-12-18 | 0.7.7 | 孤立面板空态可达；队列三态与写失败回报；回收站不可读标不完整；flush 竞态；ZIP 解压上限；导出先预算 / 跳链接；缓存与 JSONL 完整性 |
+| 2026-12-21 | 0.7.8 | 导入附件按 SHA-256 判可读与 failedHashes；入口日志不完整纳入清理计划；partial 计数；附件库枚举完整性；孤儿预算防饿死；签名精度；ZIP CRC32；导出预检 pending |
 
 ### 9.1 0.7.0 的行为约定
 
 - **队列合并写**：`pending-trash.json` 的修改按会话 id 应用在最新文件之上（`applyPendingTrashOps`），不再写回请求开始时的快照；损坏的队列文件会先复制成 `.corrupt-<时间戳>`。
 - **延迟 flush 顺序**：先写 `manifest.json`，再 `rename` 会话目录；`rename` 失败只清理本次新建的条目并保留队列记录重试。flush 开头清扫“manifest 的 id 仍在队列且没有 `session/`”的条目（审计动作 `trash-phantom`），带 `session/` 的条目不动。
 - **加载守卫**：flush 删除前检查 `agents.get(id)`，仍被加载的会话保留在队列里，下次启动再试。
-- **附件索引**：解码必须逐帧完整（zstd 魔数开头但无法成帧即判不完整）；`buildAttachmentOwners` 的完整性标记传播到 `planAttachmentCleanup`，不完整时 `deletable` 为空、`keptUnverified` 计数，并写入审计、`debug.log` 与结果弹框。索引按 `名称+mtime+size` 缓存到 `cache/sessions-library/attachment-index.json`，不完整的扫描不缓存。
+- **附件索引**：解码必须逐帧完整（zstd 魔数开头但无法成帧即判不完整）；`buildAttachmentOwners` 的完整性标记传播到 `planAttachmentCleanup`，不完整时 `deletable` 为空、`keptUnverified` 计数，并写入审计、`debug.log` 与结果弹框。索引按 `名称+精确 mtimeMs+ctimeMs+size` 缓存到 `cache/sessions-library/attachment-index.json`（0.7.8 起），不完整的扫描不缓存。
 - **导入校验**：`attachments/…` 成员写入前一律校验 SHA-256 与路径摘要一致；别名重建前校验规范对象本身；不合法名字（分隔符、盘符、控制字符、保留设备名）拒绝。
 - **审计形状**：会话级永久删除仍写 `action: "purge"`（含 `entries`）；延迟 flush 的附件汇总单独写 `action: "purge-attachments"`。
 - **孤儿附件**：预检只读，清理会重新计算会话与回收站引用、对每个候选路径做完整 SHA-256，索引不完整时整体拒绝；删除记 `action: "orphan-cleanup"`。
@@ -283,6 +284,17 @@ attachments/v1/objects|files/…               # 0.5.0 起：会话附件对象�
 - **ZIP 与导出**：解压按剩余预算传 `maxOutputLength`（导入解压与 manifest 预览都在分配前设限）；导出在读取之前先 `stat` 判预算，会话目录中的符号链接 / junction 跳过。
 - **完整性**：附件索引缓存要求 `version: 1` 且逐条校验 64 位摘要；含 `attachmentId` 的坏 JSONL 行计入扫描不完整与导出的 `attachmentScanIncomplete`。
 
+### 9.3 0.7.8 的行为约定
+
+- **导入附件可读性**：`isAttachmentReadable` 按 SHA-256 校验图片对象或别名文件的内容；`restorePackageAttachments` 返回 `failedHashes`，其摘要与不可读引用一起进入 `missingAttachmentHashes` 并按缺失降级。本地同名但字节不同的损坏对象 / 别名会先清只读位，再被包内已校验字节覆盖。
+- **入口日志完整性**：`planAttachmentCleanup(sessions, entryHealth)` 把被删会话自身日志读取的不完整计入 `indexIncomplete`；永久删除预览、回收站永久删除与启动整理均传入 entryHealth，入口日志损坏时整批附件保留。
+- **部分删除**：`deleteAttachmentObject` 返回 `partial`（一个摘要已有路径被删、另有路径失败）；汇总与审计带 `partial` / `failedPaths`，界面提示剩余路径可通过「清理孤立附件」再次清理。
+- **附件库枚举完整性**：`enumerateAttachmentStore(health)` 的非 ENOENT 失败计入 `inventoryIncomplete` 并并入 `indexIncomplete`；孤儿报告此时不校验候选，清理整批拒绝。
+- **孤儿校验预算**：只有本轮已有至少一个通过校验的候选时预算才停止扫描；若已尝试的候选全部失败，会继续扫到发现通过项或扫完（全部失败时实际尝试数可超过 200）。`verifiedBytes` 为已通过校验的字节数，`orphanBytes` 为全部无引用候选的总字节。
+- **日志签名**：先探目录，读失败返回 `null`（绝不缓存为空签名）；签名用精确 `mtimeMs:ctimeMs:size`。
+- **ZIP CRC32**：导入解压与 manifest 预览都会比对 central 目录的 CRC32 与实际解压字节，不符则拒绝。
+- **导出预检**：客户端在预检在途 / 重试期间禁用「开始导出」；`includeWorkspaceFiles` 不采用 `failed:true` 的旧预览；失败后「返回修改位置」保留 `preflightError`，待重新统计成功才解除。
+
 ## 10. 已知限制与后续
 
 | 限制 | 说明 / 可能的下一步 |
@@ -290,9 +302,9 @@ attachments/v1/objects|files/…               # 0.5.0 起：会话附件对象�
 | 云端/远端仓库同步 | Git 仓库方案 (`packages/*.zip` + `index.json`) 设计与工作量评估已完成，未实现 |
 | 包口令加密 | AES-256-GCM + PBKDF2 方案已讨论，未实现 |
 | 打开中的会话无法立即删除 | 受 §2.5 约束；只能等重启。插件可做的是提示，而不是自动化重启 |
-| ZIP 全内存构建 | 支持 GB 级包需要改流式写入 |
+| ZIP 全内存构建 | 支持 GB 级包需要改流式写入（0.7.8 不纳入，留后续） |
 | 附件索引首次构建 | 无缓存时同步解码全部会话日志；某会话日志签名变化时只重解码该会话，其余命中缓存；会话/日志很多时首次统计较慢 |
-| 孤儿附件校验预算 | 每轮预检最多校验 200 个候选 / 512 MiB（首个候选不受字节预算约束）；超出本轮预算的候选标为 `deferred`，后续较小候选若仍在预算内仍会校验；清理后可重新打开面板继续校验 |
+| 孤儿附件校验预算 | 每轮预检默认在前 200 个候选 / 512 MiB 后暂停（首个候选不受字节预算约束），但仅在本轮已有至少一个通过校验的候选时才暂停；若已尝试的全部失败会继续扫到发现通过项或扫完，因此全部失败时实际尝试数可超过 200。暂停的候选标为 `deferred`，清理后可重新打开面板继续校验 |
 | 清理审计摘要 | 每批清理的审计最多记录前 200 个请求摘要（`digests`，可能包含因共享、校验失败、已不存在或删除失败而保留的摘要）；请求数超过 200 时置 `digestsTruncated: true` |
-| 队列并发 | 单 Host 进程内已避免快照覆盖；多实例共用 `DSH_HOME` 时队列与索引缓存仍无文件锁。flush 的 await 期间若恰好被恢复，会话不会被移动，但可能已失去工作区分组 |
+| 队列并发 | 单 Host 进程内已避免快照覆盖；多实例共用 `DSH_HOME` 时队列与索引缓存仍无文件锁（0.7.8 不做）。flush 的 await 期间若恰好被恢复，会话不会被移动，但可能已失去工作区分组 |
 | 大工作区全量打包 | 去掉内置排除后由用户自行勾选；上限 200 MB / 5000 文件 |

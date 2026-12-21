@@ -43,6 +43,9 @@ const {
   readZipEntries,
   peekPackageMeta,
   collectDirectoryEntries,
+  isAttachmentReadable,
+  sessionLogSignature,
+  buildPurgeAttachmentReport,
 } = __test
 
 // The whole suite must stay inside the temporary home.
@@ -65,9 +68,26 @@ const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex')
 const frame = (text) => zstdCompressSync(Buffer.from(text, 'utf8'))
 
 /**
- * Build a small ZIP archive for the reader tests. CRC is left at zero because
- * the importer does not trust it; declaredSize lets a test lie about the
- * inflated length, the way a crafted archive does.
+ * Compute the CRC-32 the importer expects from a member's real bytes.
+ *
+ * @param {Buffer} buffer uncompressed member data.
+ * @returns {number} the checksum.
+ */
+function testCrc32(buffer) {
+  let value = 0xffffffff
+  for (let index = 0; index < buffer.length; index += 1) {
+    value ^= buffer[index]
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = (value & 1) === 1 ? (0xedb88320 ^ (value >>> 1)) : value >>> 1
+    }
+  }
+  return (value ^ 0xffffffff) >>> 0
+}
+
+/**
+ * Build a small ZIP archive for the reader tests. `data` is the uncompressed
+ * member (used for the CRC), `crc` overrides the checksum to forge a bad one,
+ * and `declaredSize` lets a test lie about the inflated length.
  */
 function buildTestZip(members) {
   const chunks = []
@@ -77,10 +97,12 @@ function buildTestZip(members) {
     const nameBytes = Buffer.from(member.name, 'utf8')
     const method = member.method ?? 8
     const declared = member.declaredSize ?? member.raw.length
+    const checksum = Number.isFinite(member.crc) ? member.crc : testCrc32(member.data ?? member.raw)
     const local = Buffer.alloc(30 + nameBytes.length)
     local.writeUInt32LE(0x04034b50, 0)
     local.writeUInt16LE(20, 4)
     local.writeUInt16LE(method, 8)
+    local.writeUInt32LE(checksum, 14)
     local.writeUInt32LE(member.raw.length, 18)
     local.writeUInt32LE(declared, 22)
     local.writeUInt16LE(nameBytes.length, 26)
@@ -91,6 +113,7 @@ function buildTestZip(members) {
     entry.writeUInt16LE(20, 4)
     entry.writeUInt16LE(20, 6)
     entry.writeUInt16LE(method, 10)
+    entry.writeUInt32LE(checksum, 16)
     entry.writeUInt32LE(member.raw.length, 20)
     entry.writeUInt32LE(declared, 24)
     entry.writeUInt16LE(nameBytes.length, 28)
@@ -651,7 +674,7 @@ check('flush keeps a queue record that changed while it was waiting', async () =
 
 check('a normal deflated ZIP member still reads', () => {
   const data = Buffer.from('hello zip', 'utf8')
-  const zip = buildTestZip([{ name: 'a.txt', raw: deflateRawSync(data), declaredSize: data.length }])
+  const zip = buildTestZip([{ name: 'a.txt', raw: deflateRawSync(data), declaredSize: data.length, data }])
   const entries = readZipEntries(zip)
   assert.equal(entries.length, 1)
   assert.equal(entries[0].name, 'a.txt')
@@ -660,7 +683,7 @@ check('a normal deflated ZIP member still reads', () => {
 
 check('a deflate bomb is stopped at the output cap, not allocated first', () => {
   const data = Buffer.alloc(5 * 1024 * 1024, 0x41)
-  const zip = buildTestZip([{ name: 'manifest.json', raw: deflateRawSync(data), declaredSize: 64, method: 8 }])
+  const zip = buildTestZip([{ name: 'manifest.json', raw: deflateRawSync(data), declaredSize: 64, method: 8, crc: 0 }])
   assert.throws(
     () => readZipEntries(zip, { unpackedLimit: 4096, residentLimit: 4096 }),
     /包解压后体积超过上限（解压已提前停止）/,
@@ -739,6 +762,242 @@ check('a restore that cannot clear a queued purge says so instead of claiming it
     rmSync(join(home, 'sessions-library', name), { force: true })
   }
   writePendingTrash({})
+})
+
+// --- 0.7.8 additions --------------------------------------------------------
+
+check('restorePackageAttachments replaces a corrupt local object and verifies readability', () => {
+  const bytes = Buffer.from('restore-corrupt-image', 'utf8')
+  const digest = sha256(bytes)
+  const shard = digest.slice(0, 2)
+  mkdirSync(join(objectsDir, shard), { recursive: true })
+  const path = join(objectsDir, shard, digest)
+  writeFileSync(path, Buffer.from('stale-bytes', 'utf8'))
+  chmodSync(path, 0o444)
+  const ref = { hash: digest, name: null }
+  assert.equal(isAttachmentReadable(ref), false, 'existence alone must not count as readable')
+  const outcome = restorePackageAttachments([{ segments: ['v1', 'objects', shard, digest], data: bytes }], null)
+  assert.equal(outcome.restored, 1)
+  assert.equal(outcome.failed, 0)
+  assert.deepEqual(outcome.failedHashes, [])
+  assert.equal(readFileSync(path).equals(bytes), true)
+  assert.equal(isAttachmentReadable(ref), true)
+})
+
+check('restorePackageAttachments rebuilds a corrupt alias and reports blocked digests', () => {
+  const bytes = Buffer.from('restore-corrupt-alias', 'utf8')
+  const object = writeObject(filesDir, bytes)
+  const aliasDir = join(aliasesDir, object.hash.slice(0, 2), object.hash)
+  mkdirSync(aliasDir, { recursive: true })
+  const aliasPath = join(aliasDir, 'report.pdf')
+  writeFileSync(aliasPath, Buffer.from('bad alias bytes', 'utf8'))
+  chmodSync(aliasPath, 0o444)
+  const ref = { hash: object.hash, name: 'report.pdf' }
+  assert.equal(isAttachmentReadable(ref), false)
+  const aliasOutcome = restorePackageAttachments([], new Map([[object.hash, ref]]))
+  assert.equal(aliasOutcome.restored, 1)
+  assert.equal(aliasOutcome.failed, 0)
+  assert.equal(readFileSync(aliasPath).equals(bytes), true)
+  assert.equal(isAttachmentReadable(ref), true)
+
+  // A directory where the image object should go blocks the write; the digest
+  // must be reported as failed so the importer can degrade that reference.
+  const blockedBytes = Buffer.from('restore-blocked', 'utf8')
+  const blockedDigest = sha256(blockedBytes)
+  const blockedShard = blockedDigest.slice(0, 2)
+  mkdirSync(join(objectsDir, blockedShard), { recursive: true })
+  const blockedPath = join(objectsDir, blockedShard, blockedDigest)
+  mkdirSync(blockedPath, { recursive: true })
+  const blocked = restorePackageAttachments([{ segments: ['v1', 'objects', blockedShard, blockedDigest], data: blockedBytes }], null)
+  assert.equal(blocked.failed, 1)
+  assert.equal(blocked.failedHashes.includes(blockedDigest), true)
+  assert.equal(isAttachmentReadable({ hash: blockedDigest, name: null }), false)
+  rmSync(blockedPath, { recursive: true, force: true })
+})
+
+check('an incomplete entry scan keeps the purged attachments', () => {
+  const candidate = writeObject(objectsDir, Buffer.from('kept-entry-health', 'utf8'))
+  const sessions = [{ sessionId: 'session-health-probe', refs: new Map([[candidate.hash, { hash: candidate.hash, name: null, bytes: 22 }]]) }]
+  const plan = planAttachmentCleanup(sessions, { incomplete: 1, rootUnreadable: false })
+  assert.equal(plan.indexIncomplete, true)
+  assert.equal(plan.deletable.length, 0)
+  assert.equal(plan.keptUnverified, 1)
+  const emptyPlan = planAttachmentCleanup([], { incomplete: 1, rootUnreadable: false })
+  assert.equal(emptyPlan.indexIncomplete, true)
+  assert.equal(existsSync(candidate.path), true)
+})
+
+check('a partially removed attachment is reported as partial, not as unchanged', () => {
+  const bytes = Buffer.from('partial-delete-probe', 'utf8')
+  const orphan = writeObject(objectsDir, bytes)
+  // A directory under the canonical file-objects name makes the second target
+  // unverifiable AFTER the image object was already removed: the digest is
+  // then failed AND partial (one path gone, one left).
+  const blockerDir = join(filesDir, orphan.hash.slice(0, 2), orphan.hash)
+  mkdirSync(blockerDir, { recursive: true })
+  const outcome = cleanupOrphans([orphan.hash])
+  assert.equal(outcome.deleted, 0)
+  assert.equal(outcome.failed, 1)
+  assert.equal(outcome.partial, 1)
+  assert.equal(outcome.deletedPaths, 1)
+  assert.equal(outcome.failedPaths, 1)
+  assert.equal(existsSync(orphan.path), false)
+  assert.equal(existsSync(blockerDir), true)
+  rmSync(blockerDir, { recursive: true, force: true })
+})
+
+check('an unreadable attachment store marks the orphan report incomplete', () => {
+  const orphan = writeObject(objectsDir, Buffer.from('store-unreadable-probe', 'utf8'))
+  const aside = join(home, 'objects-aside')
+  renameSync(objectsDir, aside)
+  writeFileSync(objectsDir, 'not a directory')
+  try {
+    const report = buildOrphanReport()
+    assert.equal(report.indexIncomplete, true)
+    assert.equal(report.inventoryIncomplete, true)
+    const outcome = cleanupOrphans([orphan.hash])
+    assert.equal(outcome.indexIncomplete, true)
+    assert.equal(outcome.inventoryIncomplete, true)
+    assert.equal(outcome.deleted, 0)
+  } finally {
+    rmSync(objectsDir, { force: true })
+    renameSync(aside, objectsDir)
+  }
+  assert.equal(existsSync(orphan.path), true)
+})
+
+check('an all-failing verification head does not keep later orphans deferred forever', () => {
+  const makeTampered = (size, fill) => {
+    const realBytes = Buffer.alloc(size, fill)
+    const digest = sha256(realBytes)
+    mkdirSync(join(objectsDir, digest.slice(0, 2)), { recursive: true })
+    const path = join(objectsDir, digest.slice(0, 2), digest)
+    writeFileSync(path, Buffer.alloc(size - 1, fill + 1))
+    chmodSync(path, 0o444)
+    return { digest, path }
+  }
+  // Own candidates, larger than every earlier leftover: two tampered objects
+  // (the would-be all-failing head) and one valid candidate right behind them.
+  const badOne = makeTampered(4096, 0x11)
+  const badTwo = makeTampered(4095, 0x22)
+  const good = writeObject(objectsDir, Buffer.alloc(4090, 0x55))
+  try {
+    const report = buildOrphanReport({ verifyLimit: 2 })
+    assert.ok(report.unverifiedCount >= 2)
+    assert.ok(report.verifiedCount >= 1, 'the scan must continue past an all-failing head')
+    assert.ok(report.deferredCount >= 1)
+    const one = report.candidates.find((candidate) => candidate.hash === badOne.digest)
+    const two = report.candidates.find((candidate) => candidate.hash === badTwo.digest)
+    const chosen = report.candidates.find((candidate) => candidate.hash === good.hash)
+    assert.ok(one, 'the first tampered candidate must be listed')
+    assert.ok(two, 'the second tampered candidate must be listed')
+    assert.equal(one.verified, false)
+    assert.equal(two.verified, false)
+    // Both were actually attempted, not deferred: the budget stopped only after
+    // the valid candidate behind them had been verified.
+    assert.notEqual(one.deferred, true)
+    assert.notEqual(two.deferred, true)
+    assert.ok(chosen)
+    assert.equal(chosen.verified, true)
+    // A budget-only regression would defer everything after two failed hashes.
+    assert.equal(report.verifiedCount, 1)
+  } finally {
+    clearReadOnly(badOne.path)
+    clearReadOnly(badTwo.path)
+    clearReadOnly(good.path)
+    rmSync(badOne.path, { force: true })
+    rmSync(badTwo.path, { force: true })
+    rmSync(good.path, { force: true })
+  }
+})
+
+check('sessionLogSignature treats an unreadable directory as unknown, not as empty', () => {
+  const notDir = join(home, 'signature-not-dir')
+  writeFileSync(notDir, 'x')
+  assert.equal(sessionLogSignature(notDir), null)
+  const emptyDir = join(home, 'signature-empty')
+  mkdirSync(emptyDir, { recursive: true })
+  assert.equal(sessionLogSignature(emptyDir), '')
+})
+
+check('a ZIP member with a wrong CRC is rejected before it is imported', () => {
+  const manifest = Buffer.from('{"format":"dsh-sessions-library-export"}', 'utf8')
+  const zip = buildTestZip([{
+    name: 'manifest.json',
+    raw: deflateRawSync(manifest),
+    declaredSize: manifest.length,
+    data: manifest,
+    crc: 0x12345678,
+  }])
+  assert.throws(() => readZipEntries(zip), /CRC/)
+  const badPath = join(home, 'crc-bad.zip')
+  writeFileSync(badPath, zip)
+  const meta = peekPackageMeta(badPath)
+  assert.equal(meta.valid, false)
+  assert.match(meta.reason, /CRC/)
+  rmSync(badPath, { force: true })
+})
+
+check('a purge preview refuses attachment deletion when an entry log is damaged', () => {
+  const id = 'purge-health-probe'
+  const entryName = '1766000000000-purge-health-probe'
+  const entryDir = join(trashRoot, entryName)
+  const sessionDir = join(entryDir, 'session')
+  mkdirSync(sessionDir, { recursive: true })
+  const digest = sha256(Buffer.from('purge-health-owner', 'utf8'))
+  const header = JSON.stringify({ type: 'session', id, cwd: 'C:\\tmp\\project' }) + '\n'
+  const broken = '{"type":"user","attachmentId":"sha256:' + digest + '","name":"lost.png"'
+  // One readable reference plus one broken line: the refs are non-empty while
+  // the entry scan is incomplete, so the preview must report the digest as kept.
+  writeFileSync(join(sessionDir, 'session.v4.jsonl.zstd'), Buffer.concat([
+    frame(header),
+    frame(attachmentEvent([{ hash: digest, name: 'lost.png', bytes: 10 }])),
+    frame(broken + '\n'),
+  ]))
+  writeFileSync(join(entryDir, 'manifest.json'), JSON.stringify({
+    id, title: 'probe', role: 'root', familyRoot: id, deletedAt: 1766000000000,
+  }))
+  const emptyEntryName = '1766000000001-purge-health-empty'
+  const emptyEntryDir = join(trashRoot, emptyEntryName)
+  mkdirSync(join(emptyEntryDir, 'session'), { recursive: true })
+  writeFileSync(join(emptyEntryDir, 'session', 'session.v4.jsonl.zstd'), Buffer.concat([
+    frame(header),
+    frame(broken + '\n'),
+  ]))
+  writeFileSync(join(emptyEntryDir, 'manifest.json'), JSON.stringify({
+    id: 'purge-health-empty', title: 'empty', role: 'root', familyRoot: 'purge-health-empty', deletedAt: 1766000000001,
+  }))
+  try {
+    const report = buildPurgeAttachmentReport([entryName])
+    assert.equal(report.totals.sessions, 1)
+    assert.equal(report.totals.referenced, 1)
+    assert.equal(report.totals.indexIncomplete, true)
+    assert.equal(report.totals.deletable, 0)
+    assert.equal(report.totals.keptUnverified, 1)
+    // A damaged entry with no readable reference must still be flagged.
+    const emptyReport = buildPurgeAttachmentReport([emptyEntryName])
+    assert.equal(emptyReport.totals.sessions, 1)
+    assert.equal(emptyReport.totals.referenced, 0)
+    assert.equal(emptyReport.totals.indexIncomplete, true)
+    assert.equal(emptyReport.totals.deletable, 0)
+  } finally {
+    rmSync(entryDir, { recursive: true, force: true })
+    rmSync(emptyEntryDir, { recursive: true, force: true })
+  }
+})
+
+check('a purge preview reports an unreadable recycle bin as an incomplete index', () => {
+  const aside = join(home, 'trash-aside-078')
+  renameSync(trashRoot, aside)
+  writeFileSync(trashRoot, 'not a directory')
+  try {
+    const report = buildPurgeAttachmentReport(['whatever'])
+    assert.equal(report.totals.sessions, 0)
+    assert.equal(report.totals.indexIncomplete, true)
+  } finally {
+    rmSync(trashRoot, { force: true })
+    renameSync(aside, trashRoot)
+  }
 })
 
 // --- summary ----------------------------------------------------------------

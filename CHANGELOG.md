@@ -6,6 +6,38 @@
 
 （暂无）
 
+## [0.7.8] - 2026-12-21
+
+### 修复
+
+- **导入时「写回失败的附件被当成可读」**：`isAttachmentReadable` 现在按 SHA-256 校验对象内容（图片对象或别名文件），不再只 `existsSync`；`restorePackageAttachments` 返回 `failedHashes`。写回失败、摘要不符、别名被拒、别名写入失败都会进入 `missingAttachmentHashes` 并按缺失降级；本地同名但字节不同的损坏对象/别名会先清只读位，再被包内已校验字节覆盖。
+- **永久删除的附件计划未计入被删会话自身日志的不完整**：`planAttachmentCleanup(sessions, entryHealth)` 把入口日志读取完整性并入 `indexIncomplete`；`buildPurgeAttachmentReport`、`purgeTrashEntries`、`flushPendingTrash` 均传入 entryHealth，入口日志损坏时预览如实显示“索引不完整”且整批附件保留。
+- **附件部分删除计数失真**：`deleteAttachmentObject` 新增 `partial`；`runAttachmentCleanup` / `cleanupOrphans` 累计 `partial`，`cleanupOrphans` 补 `failedPaths` 并写入审计；界面把“部分删除”与“完全未删”区分开，并提示剩余路径可通过「清理孤立附件」再次清理。
+- **附件库枚举失败被忽略**：`enumerateAttachmentStore(health)` 对非 ENOENT 的读取 / 枚举 / stat 失败计入 `health.incomplete`；`buildOrphanReport` 返回 `inventoryIncomplete` 并并入 `indexIncomplete`（此时不校验候选、全部 deferred）；`cleanupOrphans` 遇附件库不完整整批拒绝（`inventoryIncomplete:true`）。
+- **孤儿校验预算的 deferred 死锁**：预算只在“本轮已有至少一个通过校验的候选”时才停止扫描；若前 200 个全部校验失败，会继续扫到发现通过项或扫完（不再让后面的候选永远 deferred）。`buildOrphanReport` 新增 `verifiedBytes`，`orphanBytes` 改为全部无引用候选的总字节（界面显示“共 N 个 / X MB，其中 V 个已通过校验 / Y MB”）。
+- **日志签名精度与不可读目录**：`sessionLogSignature` 先探目录（读失败返回 `null` 而不是空签名 `''`）；签名改用精确 `mtimeMs:ctimeMs:size`，避免同毫秒改写命中旧缓存。
+- **ZIP 成员 CRC32 校验**：导入解压（`readZipEntries`）与 manifest 预览（`readZipMemberFromFile`）都校验 central 目录的 CRC32 与实际解压字节；不符时拒绝并说明成员名。
+- **客户端导出预检状态**：新增 `preflightPending`；预检在途 / 重试期间「开始导出」禁用，`includeWorkspaceFiles` 不再从 `failed:true` 的旧预览取值，失败后的「返回修改位置」保留 `preflightError` 并在重新统计成功后才解除限制。
+
+### 测试
+
+- 回归 58 项（新增 10 项）：损坏本地对象被替换并可读；损坏别名重建 + 阻塞目标 → failedHashes；入口日志不完整 → 整批保留；部分删除计数（partial / deletedPaths / failedPaths）；附件库不可读 → report / cleanup 拒绝；全失败候选头不再饿死后继（verifyLimit:2 注入，另自建通过候选断言两个坏候选确实被校验、未被 deferred）；sessionLogSignature 对文件目录返回 null、空目录返回 ''；ZIP CRC 篡改 → readZipEntries 抛错且 peek 无效；purge 预览在条目日志损坏（有引用 / 无引用两种）时 `totals.indexIncomplete===true`、`deletable===0`、`keptUnverified` 正确；回收站根不可读 → 预览 `totals.indexIncomplete===true`。命令行 Node v24.19 与 Electron Node v24.22.3 均通过。
+
+### 不在本版范围
+
+- **ZIP 全内存流式化**：0.7.8 只加成员 CRC32 校验，读包 / 写包仍整体驻留内存；GB 级大包需改流式写入，留后续（design §10）。
+- **跨进程文件锁**：多实例共用 `DSH_HOME` 时队列与索引缓存仍无文件锁，0.7.8 不做（design §10）。
+
+### 验证
+
+- `npm run check` 通过；`npm test` 58/58（CLI Node v24.19.0 与 Electron Node v24.22.3）。
+- 0.7.7 真宿主：2026-12-18 17:00:55 重启加载 0.7.7（`plugin activated`、`route registered 19`、selftest workspaces=16 sessions=247 archived=89），17:01:39 `[orphans] end requested=57 deleted=57 failed=0 bytes=10656764` —— 「清理孤立附件」确认流程实机验证通过；2026-12-21 09:39 再次启动仍为 0.7.7。
+- 0.7.8 安装后需重启 DSH 才会加载（运行中进程仍是 0.7.7）；本轮客户端改动（导出预检 pending、partial / verifiedBytes 文案）仅静态核验，需重启后人工点验。
+
+### 文档
+
+- README 兼容性行更新为：0.3.0-rc.2 已验证 Host 启动 / 19 路由 / 自检及 0.7.7 的「清理孤立附件」确认流程，其余界面未逐项实机验证；测试计数 56。design 更新 §9.2 / §10（孤儿校验预算规则）并新增 §9.3 0.7.8 行为约定。
+
 ## [0.7.7] - 2026-12-18
 
 ### 修复
@@ -28,7 +60,7 @@
 ### 验证
 
 - `npm run check` 通过；`npm test` 48/48（CLI Node v24.19.0 与 Electron Node v24.22.3）。
-- 0.3.0-rc.2 真宿主上 0.7.6 的重启加载与自检已通过（2026-12-18 10:25 日志：`plugin activated`、`route registered 19`、selftest ok）；0.7.7 安装后需重启 DSH 才会加载，Host 运行态验证待重启确认；客户端界面（空回收站下的孤立附件面板等）仅静态核验，需重启后人工点验。
+- 0.3.0-rc.2 真宿主上 0.7.6 的重启加载与自检已通过（2026-12-18 10:25 日志：`plugin activated`、`route registered 19`、selftest ok）；0.7.7 安装后需重启 DSH 才会加载（后续重启加载、自检与「清理孤立附件」实机验证见 0.7.8 验证段）；客户端界面（空回收站下的孤立附件面板等）其余部分仅静态核验，需重启后人工点验。
 
 ### 文档
 
