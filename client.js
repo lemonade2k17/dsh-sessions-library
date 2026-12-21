@@ -15,12 +15,12 @@ window.__ModuleLoader__.load({
 
     /** Sessions shown per group before "view all". */
     const PREVIEW_LIMIT = 5
-    /** Movement in CSS pixels that turns a press on a session row into a drag. */
-    const SESSION_DRAG_THRESHOLD = 5
+    /** Movement in CSS pixels that turns a press on a selectable item into a drag. */
+    const SELECTION_DRAG_THRESHOLD = 5
     /** Distance from the list edge (CSS pixels) where a drag begins auto-scrolling. */
-    const SESSION_DRAG_SCROLL_EDGE = 56
+    const SELECTION_DRAG_SCROLL_EDGE = 56
     /** Fastest auto-scroll step per animation frame (CSS pixels). */
-    const SESSION_DRAG_SCROLL_STEP = 18
+    const SELECTION_DRAG_SCROLL_STEP = 18
     const SNAPSHOT_PATH = 'api/sessions-library/snapshot'
     const LOGS_PATH = 'api/sessions-library/logs'
     const LOGS_CLEAR_PATH = 'api/sessions-library/logs-clear'
@@ -422,8 +422,13 @@ window.__ModuleLoader__.load({
         + ' transition: background-color 120ms ease, box-shadow 120ms ease; }',
       '.sl-row:hover { background: color-mix(in srgb, currentColor 5%, transparent); }',
       '.sl-row:active { background: color-mix(in srgb, currentColor 8%, transparent); }',
-      // Sweeping a range keeps a grabbing cursor across every row it crosses.
-      '.sl-root[data-row-dragging="true"] .sl-row { cursor: grabbing; }',
+      // Group headers and trash cards are drag-selectable too: text inside
+      // them must not be selected while a sweep passes over.
+      '.sl-group-head, .sl-trash-family { user-select: none; -webkit-user-select: none; }',
+      // Sweeping a range keeps a grabbing cursor across every item it crosses.
+      '.sl-root[data-selection-dragging="true"] .sl-row,'
+        + ' .sl-root[data-selection-dragging="true"] .sl-group-head[data-group-id],'
+        + ' .sl-root[data-selection-dragging="true"] .sl-trash-family { cursor: grabbing; }',
       // A checked row keeps an accent tint plus a left bar, so the selection is
       // still readable when the list is scrolled away from the checkboxes.
       '.sl-row[data-checked="true"] { background: color-mix(in srgb, var(--sl-accent) 13%, transparent);'
@@ -857,39 +862,37 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Resolve the inclusive range of visible session ids a drag sweep spans.
+     * Resolve the inclusive range of visible drag-item ids a sweep spans.
      *
-     * @param {string[]} rowIds visible session ids in visual order.
-     * @param {string} anchorId session id where the press started.
-     * @param {string} currentId session id currently under the pointer.
+     * Items are whatever the current view rendered as selectable: session rows,
+     * workspace headers and recycle-bin family cards share one DOM-ordered list.
+     *
+     * @param {string[]} itemIds visible drag-item ids in visual order.
+     * @param {string} anchorId item id where the press started.
+     * @param {string} currentId item id currently under the pointer.
      * @returns {string[]} ids from either end to the other, or [] when an end is missing.
      */
-    function dragSelectionRange(rowIds, anchorId, currentId) {
-      const anchorIndex = rowIds.indexOf(anchorId)
-      const currentIndex = rowIds.indexOf(currentId)
+    function dragSelectionRange(itemIds, anchorId, currentId) {
+      const anchorIndex = itemIds.indexOf(anchorId)
+      const currentIndex = itemIds.indexOf(currentId)
       if (anchorIndex < 0 || currentIndex < 0) return []
       const start = Math.min(anchorIndex, currentIndex)
       const end = Math.max(anchorIndex, currentIndex)
-      return rowIds.slice(start, end + 1)
+      return itemIds.slice(start, end + 1)
     }
 
     /**
-     * Apply a drag's target state to a contiguous range of visible sessions.
+     * Set ids in a selection map to one target state, leaving the rest alone.
      *
-     * Rows outside the range keep their state, and the incoming map is returned
-     * unchanged when the whole range already matches the target: moving across
-     * an unchanged row must not schedule a pointless re-render.
+     * The incoming map is returned unchanged when every id already matches the
+     * target: moving across unchanged items must not schedule a pointless render.
      *
      * @param {Record<string, boolean>} selection current selection map.
-     * @param {string[]} rowIds visible session ids in visual order.
-     * @param {string} anchorId session id where the press started.
-     * @param {string} currentId session id currently under the pointer.
-     * @param {boolean} target true to check the range, false to uncheck it.
+     * @param {string[]} ids ids to set.
+     * @param {boolean} target true to check the ids, false to uncheck them.
      * @returns {Record<string, boolean>} next selection map, or selection when unchanged.
      */
-    function dragSelectionUpdate(selection, rowIds, anchorId, currentId, target) {
-      const ids = dragSelectionRange(rowIds, anchorId, currentId)
-      if (ids.length === 0) return selection
+    function applySelectionTarget(selection, ids, target) {
       let next = null
       for (const id of ids) {
         if (target === true) {
@@ -903,6 +906,20 @@ window.__ModuleLoader__.load({
         }
       }
       return next === null ? selection : next
+    }
+
+    /**
+     * Apply a drag's target state to a contiguous range of visible items.
+     *
+     * @param {Record<string, boolean>} selection current selection map.
+     * @param {string[]} itemIds visible drag-item ids in visual order.
+     * @param {string} anchorId item id where the press started.
+     * @param {string} currentId item id currently under the pointer.
+     * @param {boolean} target true to check the range, false to uncheck it.
+     * @returns {Record<string, boolean>} next selection map, or selection when unchanged.
+     */
+    function dragSelectionUpdate(selection, itemIds, anchorId, currentId, target) {
+      return applySelectionTarget(selection, dragSelectionRange(itemIds, anchorId, currentId), target)
     }
 
     /**
@@ -924,9 +941,9 @@ window.__ModuleLoader__.load({
         const [expandedByFilter, setExpandedByFilter] = React.useState(loadExpandedGroups)
         const [showAll, setShowAll] = React.useState({})
         const [selected, setSelected] = React.useState({})
-        // True while a sweep across session rows is in progress; only the cursor
-        // and text-selection rules depend on it, the gesture itself lives in refs.
-        const [rowDragging, setRowDragging] = React.useState(false)
+        // True while a sweep across selectable items is in progress; only the
+        // cursor and text-selection rules depend on it, the gesture lives in refs.
+        const [selectionDragging, setSelectionDragging] = React.useState(false)
         const [view, setView] = React.useState('library')
         const [trash, setTrash] = React.useState([])
         const [trashPhase, setTrashPhase] = React.useState('idle')
@@ -1024,11 +1041,16 @@ window.__ModuleLoader__.load({
         // starts at its own top instead of inheriting the previous list's
         // position (which makes the swap read as a content flash).
         const scrollRef = React.useRef(null)
-        // Drag-selection gesture over library session rows. Nothing is selected
-        // when a press starts: only crossing SESSION_DRAG_THRESHOLD makes it a
-        // drag, so a plain click keeps its old meaning (checkbox toggles, row opens).
-        const sessionDragRef = React.useRef(null)
-        const sessionDragFrameRef = React.useRef(0)
+        // Drag-selection gesture over selectable items (session rows, workspace
+        // headers and recycle-bin family cards). Nothing is selected when a press
+        // starts: only crossing SELECTION_DRAG_THRESHOLD makes it a drag, so a
+        // plain click keeps its old meaning.
+        const selectionDragRef = React.useRef(null)
+        const selectionDragFrameRef = React.useRef(0)
+        // The pointer listeners below are attached once; when a swept workspace
+        // header expands to its sessions they read the latest groups through this
+        // ref instead of the first render's closure.
+        const groupsRef = React.useRef([])
         // A sweep still ends with one browser click on release. This guard makes
         // that click a no-op so it neither opens the session nor toggles a row a
         // second time; it is cleared when the next press starts (and after a short
@@ -1177,40 +1199,40 @@ window.__ModuleLoader__.load({
         }, [view])
 
         // Pointer listeners for the drag-selection gesture. They stay attached
-        // for the page's lifetime and only act while sessionDragRef holds a press
-        // that began on a session row.
+        // for the page's lifetime and only act while selectionDragRef holds a
+        // press that began on a selectable item.
         React.useEffect(() => {
           const onMouseMove = (event) => {
-            const drag = sessionDragRef.current
+            const drag = selectionDragRef.current
             if (!drag) return
             if ((event.buttons & 1) !== 1) {
               // The release happened outside the window (or the button was lost).
-              finishSessionDrag()
+              finishDrag()
               return
             }
             drag.clientX = event.clientX
             drag.clientY = event.clientY
             if (!drag.moved) {
               const distance = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY)
-              if (distance < SESSION_DRAG_THRESHOLD) return
+              if (distance < SELECTION_DRAG_THRESHOLD) return
               drag.moved = true
-              setRowDragging(true)
-              // Moving selects the anchor too; from here the target never flips.
-              applySessionDragRange(drag.anchorId, drag.anchorId, drag.target)
+              setSelectionDragging(true)
+              // Moving applies the anchor too; from here the target never flips.
+              applyDragRange(drag.anchorId, drag.anchorId, drag.target)
             }
-            const hovered = sessionRowUnderPointer(event.clientX, event.clientY)
-            if (hovered !== null) applySessionDragRange(drag.anchorId, hovered, drag.target)
-            scheduleSessionDragAutoScroll()
+            const hovered = dragItemUnderPointer(event.clientX, event.clientY)
+            if (hovered !== null) applyDragRange(drag.anchorId, hovered, drag.target)
+            scheduleDragAutoScroll()
           }
-          const onMouseUp = () => finishSessionDrag()
-          const onBlur = () => finishSessionDrag()
+          const onMouseUp = () => finishDrag()
+          const onBlur = () => finishDrag()
           // Leaving the window has no reliable mouseup (and no native mousemove
           // outside it); end the gesture so auto-scroll cannot run on unattended.
           const onMouseOut = (event) => {
-            if (event.relatedTarget === null) finishSessionDrag()
+            if (event.relatedTarget === null) finishDrag()
           }
           const onVisibility = () => {
-            if (document.visibilityState === 'hidden') finishSessionDrag()
+            if (document.visibilityState === 'hidden') finishDrag()
           }
           window.addEventListener('mousemove', onMouseMove)
           window.addEventListener('mouseup', onMouseUp)
@@ -1223,11 +1245,11 @@ window.__ModuleLoader__.load({
             window.removeEventListener('blur', onBlur)
             window.removeEventListener('mouseout', onMouseOut)
             document.removeEventListener('visibilitychange', onVisibility)
-            if (sessionDragFrameRef.current !== 0) {
-              cancelAnimationFrame(sessionDragFrameRef.current)
-              sessionDragFrameRef.current = 0
+            if (selectionDragFrameRef.current !== 0) {
+              cancelAnimationFrame(selectionDragFrameRef.current)
+              selectionDragFrameRef.current = 0
             }
-            sessionDragRef.current = null
+            selectionDragRef.current = null
             if (dragClickGuardTimerRef.current !== null) {
               clearTimeout(dragClickGuardTimerRef.current)
               dragClickGuardTimerRef.current = null
@@ -1284,6 +1306,7 @@ window.__ModuleLoader__.load({
           }
           return result
         }, [allGroups, filter, query])
+        groupsRef.current = groups
 
         // Recycle-bin entries grouped into the families they were deleted as,
         // then narrowed by the bin search and ordered by the chosen sort.
@@ -1572,32 +1595,44 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * List the rendered library session rows in visual order.
+         * List the rendered drag items in visual order.
          *
-         * The range is resolved against the DOM, not against the group data:
-         * collapsed groups and a group's trimmed "view all" rows are not on
-         * screen, so a sweep can only cover what the pointer can actually cross.
+         * The range is resolved against the DOM, not against the data: collapsed
+         * groups, a group's trimmed "view all" rows and collapsed recycle-bin
+         * buckets are not on screen, so a sweep can only cross rendered items.
+         * Workspace headers and their rows share one ordered list, so a drag can
+         * run from a header into rows, up to a header, or across headers.
          *
-         * @returns {HTMLElement[]} rendered session rows carrying a session id.
+         * @returns {Array<{ element: HTMLElement, id: string, kind: string, key: string }>} rendered drag items.
          */
-        function sessionRowsInDom() {
+        function dragItemsInDom() {
           const root = rootRef.current
           if (!root) return []
-          return Array.from(root.querySelectorAll('.sl-row[data-session-id]'))
-            .filter((row) => {
-              const id = row.getAttribute('data-session-id')
-              return typeof id === 'string' && id !== ''
-            })
+          const items = []
+          for (const element of Array.from(root.querySelectorAll('[data-drag-item]'))) {
+            // A trash family fading out after an action is no longer selectable;
+            // pointer-events only stops hit-testing, not a range passing over it.
+            if (element.getAttribute('data-removing') === 'true') continue
+            const id = element.getAttribute('data-drag-item')
+            const kind = element.getAttribute('data-drag-kind')
+            const key = element.getAttribute('data-drag-key')
+            if (typeof id === 'string' && id !== ''
+              && typeof kind === 'string' && kind !== ''
+              && typeof key === 'string' && key !== '') {
+              items.push({ element, id, kind, key })
+            }
+          }
+          return items
         }
 
         /**
-         * Identify the session row under one viewport point.
+         * Identify the drag item under one viewport point.
          *
          * @param {number} clientX pointer x in viewport pixels.
          * @param {number} clientY pointer y in viewport pixels.
-         * @returns {string|null} session id, or null when the point is not on a session row.
+         * @returns {string|null} item id, or null when the point is not on a selectable item.
          */
-        function sessionRowUnderPointer(clientX, clientY) {
+        function dragItemUnderPointer(clientX, clientY) {
           const root = rootRef.current
           if (!root) return null
           let element = null
@@ -1607,51 +1642,88 @@ window.__ModuleLoader__.load({
             element = null
           }
           if (!element || !root.contains(element)) return null
-          const row = typeof element.closest === 'function' ? element.closest('.sl-row[data-session-id]') : null
-          if (!row || !root.contains(row)) return null
-          const id = row.getAttribute('data-session-id')
+          const item = typeof element.closest === 'function' ? element.closest('[data-drag-item]') : null
+          if (!item || !root.contains(item)) return null
+          const id = item.getAttribute('data-drag-item')
           return typeof id === 'string' && id !== '' ? id : null
         }
 
         /**
-         * Apply a drag's target state to the swept range of visible sessions.
+         * Apply a drag's target state to the swept range of visible items.
          *
-         * When the pointer is over no row (a group header or the list padding)
-         * only the anchor is applied, so the drag that began on it still has an
-         * effect and the range grows again as soon as another row is reached.
+         * A session item sets that session; a workspace header sets every session
+         * of its group (including rows hidden by collapse or by the preview
+         * limit, exactly like its checkbox); a trash item sets its recycle-bin
+         * family key. When the pointer is over no item (a non-draggable bucket
+         * header or the list padding) only the anchor is applied, so the drag
+         * still has an effect and the range grows on the next item.
          *
-         * @param {string} anchorId row where the press began.
-         * @param {string|null} currentId row under the pointer, or null.
+         * @param {string} anchorId item where the press began.
+         * @param {string|null} currentId item under the pointer, or null.
          * @param {boolean} target true to check the range, false to uncheck it.
          * @returns {void}
          */
-        function applySessionDragRange(anchorId, currentId, target) {
-          const rowIds = sessionRowsInDom().map((row) => row.getAttribute('data-session-id'))
-          const current = currentId === null ? anchorId : currentId
-          setSelected((selection) => dragSelectionUpdate(selection, rowIds, anchorId, current, target))
+        function applyDragRange(anchorId, currentId, target) {
+          const items = dragItemsInDom()
+          const ids = dragSelectionRange(items.map((item) => item.id), anchorId, currentId === null ? anchorId : currentId)
+          if (ids.length === 0) return
+          const inRange = new Set(ids)
+          const sessionIds = new Set()
+          const trashKeys = new Set()
+          for (const item of items) {
+            if (!inRange.has(item.id)) continue
+            if (item.kind === 'session') {
+              sessionIds.add(item.key)
+            } else if (item.kind === 'group') {
+              const group = groupsRef.current.find((candidate) => candidate.id === item.key)
+              if (group) for (const session of group.sessions) sessionIds.add(session.id)
+            } else if (item.kind === 'trash') {
+              trashKeys.add(item.key)
+            }
+          }
+          if (sessionIds.size > 0) {
+            const list = [...sessionIds]
+            setSelected((selection) => applySelectionTarget(selection, list, target))
+          }
+          if (trashKeys.size > 0) {
+            const list = [...trashKeys]
+            setTrashSelected((selection) => applySelectionTarget(selection, list, target))
+          }
         }
 
         /**
-         * Arm a possible drag gesture on one session row.
+         * Arm a possible drag gesture on one selectable item.
          *
-         * The anchor's opposite state becomes the drag target and stays fixed for
-         * the whole gesture: sweeping from an unchecked row selects, sweeping from
-         * a checked one unselects. Selection is not touched before the pointer has
-         * moved far enough to count as a drag.
+         * The anchor's opposite state becomes the drag target and stays fixed:
+         * a session or trash entry toggles against its own checked state; a
+         * workspace header selects its whole group unless the group is already
+         * fully selected, in which case it clears the group (the same direction
+         * as clicking that header's checkbox). Selection is not touched before
+         * the pointer has moved far enough to count as a drag.
          *
-         * @param {string} sessionId anchor session id.
-         * @param {MouseEvent} event pointer-down event of the row.
+         * @param {'session'|'group'|'trash'} kind kind of the anchor item.
+         * @param {string} key session id, workspace id or trash family key.
+         * @param {MouseEvent} event pointer-down event of the item.
          * @returns {void}
          */
-        function beginSessionDrag(sessionId, event) {
+        function beginDrag(kind, key, event) {
           if (event.button !== 0) return
-          if (sessionDragFrameRef.current !== 0) {
-            cancelAnimationFrame(sessionDragFrameRef.current)
-            sessionDragFrameRef.current = 0
+          if (selectionDragFrameRef.current !== 0) {
+            cancelAnimationFrame(selectionDragFrameRef.current)
+            selectionDragFrameRef.current = 0
           }
-          sessionDragRef.current = {
-            anchorId: sessionId,
-            target: selected[sessionId] !== true,
+          let target = true
+          if (kind === 'trash') {
+            target = trashSelected[key] !== true
+          } else if (kind === 'group') {
+            const group = groupsRef.current.find((candidate) => candidate.id === key)
+            target = group ? selectionStateOf(selected, group.sessions) !== 'all' : false
+          } else {
+            target = selected[key] !== true
+          }
+          selectionDragRef.current = {
+            anchorId: kind + ':' + key,
+            target,
             startX: event.clientX,
             startY: event.clientY,
             clientX: event.clientX,
@@ -1671,16 +1743,16 @@ window.__ModuleLoader__.load({
          *
          * @returns {void}
          */
-        function finishSessionDrag() {
-          const drag = sessionDragRef.current
+        function finishDrag() {
+          const drag = selectionDragRef.current
           if (!drag) return
-          sessionDragRef.current = null
-          if (sessionDragFrameRef.current !== 0) {
-            cancelAnimationFrame(sessionDragFrameRef.current)
-            sessionDragFrameRef.current = 0
+          selectionDragRef.current = null
+          if (selectionDragFrameRef.current !== 0) {
+            cancelAnimationFrame(selectionDragFrameRef.current)
+            selectionDragFrameRef.current = 0
           }
           if (drag.moved) {
-            setRowDragging(false)
+            setSelectionDragging(false)
             suppressDragClick()
           }
         }
@@ -1721,37 +1793,37 @@ window.__ModuleLoader__.load({
          * Scroll the list while a drag rests near its top or bottom edge.
          *
          * The step grows with the distance into the edge zone (1-18 px per
-         * animation frame). After each scroll the row now under the stationary
+         * animation frame). After each scroll the item now under the stationary
          * pointer is applied to the drag target, so a long list can be swept
          * without releasing the button.
          *
          * @returns {void}
          */
-        function stepSessionDragAutoScroll() {
-          sessionDragFrameRef.current = 0
-          const drag = sessionDragRef.current
+        function stepDragAutoScroll() {
+          selectionDragFrameRef.current = 0
+          const drag = selectionDragRef.current
           const scroller = scrollRef.current
           if (!drag || drag.moved !== true || !scroller) return
           const rect = scroller.getBoundingClientRect()
           let delta = 0
-          if (drag.clientY >= rect.top && drag.clientY < rect.top + SESSION_DRAG_SCROLL_EDGE) {
+          if (drag.clientY >= rect.top && drag.clientY < rect.top + SELECTION_DRAG_SCROLL_EDGE) {
             delta = -Math.ceil(
-              ((rect.top + SESSION_DRAG_SCROLL_EDGE - drag.clientY) / SESSION_DRAG_SCROLL_EDGE)
-                * SESSION_DRAG_SCROLL_STEP,
+              ((rect.top + SELECTION_DRAG_SCROLL_EDGE - drag.clientY) / SELECTION_DRAG_SCROLL_EDGE)
+                * SELECTION_DRAG_SCROLL_STEP,
             )
-          } else if (drag.clientY <= rect.bottom && drag.clientY > rect.bottom - SESSION_DRAG_SCROLL_EDGE) {
+          } else if (drag.clientY <= rect.bottom && drag.clientY > rect.bottom - SELECTION_DRAG_SCROLL_EDGE) {
             delta = Math.ceil(
-              ((drag.clientY - (rect.bottom - SESSION_DRAG_SCROLL_EDGE)) / SESSION_DRAG_SCROLL_EDGE)
-                * SESSION_DRAG_SCROLL_STEP,
+              ((drag.clientY - (rect.bottom - SELECTION_DRAG_SCROLL_EDGE)) / SELECTION_DRAG_SCROLL_EDGE)
+                * SELECTION_DRAG_SCROLL_STEP,
             )
           }
           if (delta === 0) return
           const before = scroller.scrollTop
           scroller.scrollTop = before + delta
           if (scroller.scrollTop === before) return
-          const hovered = sessionRowUnderPointer(drag.clientX, drag.clientY)
-          if (hovered !== null) applySessionDragRange(drag.anchorId, hovered, drag.target)
-          sessionDragFrameRef.current = requestAnimationFrame(stepSessionDragAutoScroll)
+          const hovered = dragItemUnderPointer(drag.clientX, drag.clientY)
+          if (hovered !== null) applyDragRange(drag.anchorId, hovered, drag.target)
+          selectionDragFrameRef.current = requestAnimationFrame(stepDragAutoScroll)
         }
 
         /**
@@ -1759,15 +1831,15 @@ window.__ModuleLoader__.load({
          *
          * @returns {void}
          */
-        function scheduleSessionDragAutoScroll() {
-          const drag = sessionDragRef.current
+        function scheduleDragAutoScroll() {
+          const drag = selectionDragRef.current
           const scroller = scrollRef.current
-          if (!drag || drag.moved !== true || !scroller || sessionDragFrameRef.current !== 0) return
+          if (!drag || drag.moved !== true || !scroller || selectionDragFrameRef.current !== 0) return
           const rect = scroller.getBoundingClientRect()
-          const nearTop = drag.clientY >= rect.top && drag.clientY < rect.top + SESSION_DRAG_SCROLL_EDGE
-          const nearBottom = drag.clientY <= rect.bottom && drag.clientY > rect.bottom - SESSION_DRAG_SCROLL_EDGE
+          const nearTop = drag.clientY >= rect.top && drag.clientY < rect.top + SELECTION_DRAG_SCROLL_EDGE
+          const nearBottom = drag.clientY <= rect.bottom && drag.clientY > rect.bottom - SELECTION_DRAG_SCROLL_EDGE
           if (nearTop || nearBottom) {
-            sessionDragFrameRef.current = requestAnimationFrame(stepSessionDragAutoScroll)
+            selectionDragFrameRef.current = requestAnimationFrame(stepDragAutoScroll)
           }
         }
 
@@ -3244,6 +3316,9 @@ window.__ModuleLoader__.load({
               key: session.id,
               className: 'sl-row',
               'data-session-id': session.id,
+              'data-drag-item': 'session:' + session.id,
+              'data-drag-kind': 'session',
+              'data-drag-key': session.id,
               // Selection is painted by the stylesheet so hover can still win.
               'data-checked': checked ? 'true' : 'false',
               role: 'button',
@@ -3261,7 +3336,7 @@ window.__ModuleLoader__.load({
                 // deliberately not excluded so a sweep can also start on it.
                 if (target && typeof target.closest === 'function'
                   && target.closest('button, a, input, textarea, select')) return
-                beginSessionDrag(session.id, event)
+                beginDrag('session', session.id, event)
               },
               onKeyDown: (event) => {
                 if (event.key !== 'Enter' && event.key !== ' ') return
@@ -3321,10 +3396,26 @@ window.__ModuleLoader__.load({
             {
               key: 'head',
               className: 'sl-group-head',
+              'data-group-id': group.id,
+              'data-drag-item': 'group:' + group.id,
+              'data-drag-kind': 'group',
+              'data-drag-key': group.id,
               role: 'button',
               tabIndex: 0,
               'aria-expanded': open ? 'true' : 'false',
-              onClick: () => toggleGroup(group.id),
+              onClick: () => {
+                // A sweep that began on the header (or its checkbox) must not
+                // also fold the group on the click that follows release.
+                if (dragClickSuppressed()) return
+                toggleGroup(group.id)
+              },
+              onMouseDown: (event) => {
+                if (event.button !== 0) return
+                const target = event.target
+                if (target && typeof target.closest === 'function'
+                  && target.closest('button, a, input, textarea, select')) return
+                beginDrag('group', group.id, event)
+              },
               onKeyDown: (event) => {
                 if (event.key !== 'Enter' && event.key !== ' ') return
                 event.preventDefault()
@@ -3333,7 +3424,10 @@ window.__ModuleLoader__.load({
             },
             renderCheckbox(
               groupSelection,
-              () => toggleGroupSelection(group.sessions),
+              (event) => {
+                if (event && event.type === 'click' && dragClickSuppressed()) return
+                toggleGroupSelection(group.sessions)
+              },
               `勾选「${group.title}」中的会话`,
             ),
             h(
@@ -3563,16 +3657,34 @@ window.__ModuleLoader__.load({
             {
               key: family.key,
               className: 'sl-trash-family',
+              'data-family-key': family.key,
+              'data-drag-item': 'trash:' + family.key,
+              'data-drag-kind': 'trash',
+              'data-drag-key': family.key,
               'data-removing': trashRemoving[family.key] === true ? 'true' : 'false',
               style: cardStyle,
+              onMouseDown: (event) => {
+                if (event.button !== 0) return
+                const target = event.target
+                // Restore / cancel buttons keep their own click; the family
+                // checkbox (a span) is intentionally not excluded so a sweep can
+                // also start on it or on any member row of the card.
+                if (target && typeof target.closest === 'function'
+                  && target.closest('button, a, input, textarea, select')) return
+                beginDrag('trash', family.key, event)
+              },
             },
             h(
               'div',
               { style: dialogFamilyHeadStyle },
               renderCheckbox(
                 trashSelected[family.key] === true ? 'all' : 'none',
-                () => toggleTrashFamily(family.key),
-                '选择该回收站条目',
+                (event) => {
+                  // A sweep ending on this checkbox must not toggle it again.
+                  if (event && event.type === 'click' && dragClickSuppressed()) return
+                  toggleTrashFamily(family.key)
+                },
+                '选择该回收站条目（可按住拖动连续勾选）',
               ),
               h(
                 'span',
@@ -5467,7 +5579,7 @@ window.__ModuleLoader__.load({
             'span',
             {
               className: 'sl-drag-hint',
-              title: '按住任意会话行或复选框上下拖动，可连续勾选 / 取消；单击行仍是打开会话',
+              title: '按住会话行、工作区标题或复选框上下拖动，可连续勾选 / 取消；单击仍保持原行为',
             },
             '按住拖动可连续勾选',
           ),
@@ -5642,7 +5754,7 @@ window.__ModuleLoader__.load({
 
         return h(
           'div',
-          { className: 'sl-root', ref: rootRef, 'data-row-dragging': rowDragging ? 'true' : undefined },
+          { className: 'sl-root', ref: rootRef, 'data-selection-dragging': selectionDragging ? 'true' : undefined },
           h('style', null, CSS),
           h(
             'header',
@@ -6249,7 +6361,7 @@ window.__ModuleLoader__.load({
     // The Node test harness (test/client.test.mjs) sets this flag before loading
     // the module; the browser build never exposes the pure helpers.
     if (typeof window !== 'undefined' && window.__DSH_SESSIONS_LIBRARY_CLIENT_TEST__ === true) {
-      plugin.__test = { dragSelectionRange, dragSelectionUpdate }
+      plugin.__test = { dragSelectionRange, dragSelectionUpdate, applySelectionTarget }
     }
     return plugin
   },
