@@ -10,7 +10,7 @@ DeepSeek Harness 桌面端的会话管理插件：把 `~/.dsh/sessions` 下的�
 
 | 区域 | 能力 |
 | --- | --- |
-| 会话库 | 按工作区分组（卡片式，组内默认展开 5 条，可「查看全部」）；「未归档会话 / 全部会话」筛选；按标题或工作区搜索；一键展开/收起全部；分组折叠会重置该组的「查看全部」 |
+| 会话库 | 按工作区分组（卡片式，组内默认展开 5 条，可「查看全部」）；「未归档会话 / 全部会话」筛选；按标题或工作区搜索；一键展开/收起全部；分组折叠会重置该组的「查看全部」；**按住鼠标左键上下拖动会话行或复选框可连续勾选 / 取消**（以起点行状态取反为目标态，覆盖扫过的可见行区间；拖到列表上下边缘自动滚动；松开后不误打开会话；单击行为不变） |
 | 勾选操作（底部 dock） | 移入回收站、导出所选、清除选择；未勾选时按钮置灰不可点；进入回收站/操作日志会清空会话库的勾选 |
 | 回收站 | **按工作区分组**，组可折叠、可整组勾选；恢复回会话库、永久删除（需输入「永久删除」确认）、被应用保留的会话会排队到下次启动整理，删除成功的条目带淡出动画。**永久删除会一并清理该会话带的会话附件，但只清「没有其他会话在用」的那些**：确认框先显示会删多少、会保留多少（被其他会话复用的保留），删除后列出实际结果。回收站工具栏另有**「清理孤立附件」**：第一次点击只读取预检（无引用附件的个数、体积、已校验数量），在面板里确认后才删除校验通过且仍无引用的对象；索引不完整时只提示、不提供清理 |
 | 操作日志 | 每条动作记录（含时间、动作、会话），可搜索、排序、勾选删除，也可整表清空 |
@@ -57,7 +57,7 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 - profile 的 `package.json` 写成 `"dsh-sessions-library": "file:D:/packages/dsh-sessions-library-0.5.0.tgz"`，然后在该 profile 目录执行 `pnpm install`；
 - 若已发布到 npm 或私有源，直接按插件名安装。
 
-各基线的现成包在 `release/v<版本>/`（含 `SHA256SUMS`）：当前最新为 `release/v0.7.8/dsh-sessions-library-0.7.8.tgz`。
+各基线的现成包在 `release/v<版本>/`（含 `SHA256SUMS`）：当前最新为 `release/v0.7.9/dsh-sessions-library-0.7.9.tgz`。
 
 ### 安装完成后的自检
 
@@ -133,12 +133,12 @@ npm pack     # 在本仓库生成 dsh-sessions-library-<version>.tgz
 | `client.js` | Client 半：`window.__ModuleLoader__.load` 注册 `sidebar.panellist` 与 `main` 两个界面 |
 | `cordis.patch.yml` | Bundle patch：把本包主入口注册为 Host 插件，`package.json` 的 `dsh.client` 负责加载浏览器半 |
 | `locale/*.json` | 侧边栏条目的多语言标题 |
-| `docs/design.md` | 设计文档（v0.7.8，与当前实现同步） |
+| `docs/design.md` | 设计文档（v0.7.9，与当前实现同步） |
 | `release/v<版本>/` | 各基线的离线包（`.tgz`）与 `SHA256SUMS` |
 
-- 改 Host：必须重启 DSH；改 Client：浏览器强刷（Ctrl+F5）即可。
-- 静态检查：`npm run check`（对 `index.js`、`client.js` 与测试文件做语法检查）。
-- 回归测试：`npm test` 运行 `test/host.test.mjs`（58 项，使用临时 `DSH_HOME`，不触碰真实 `~/.dsh`）；覆盖 Host 逻辑，不含界面自动化。
+- 改 Host：必须重启 DSH；改 Client：安装 / 升级后请重启 DSH（若只是开发中改了 client.js，可先尝试浏览器强刷 Ctrl+F5，未生效再重启）。
+- 静态检查：`npm run check`（对 `index.js`、`client.js`、`test/host.test.mjs`、`test/client.test.mjs` 做语法检查）。
+- 回归测试：`npm test` 运行 `test/host.test.mjs`（Host 逻辑 58 项，使用临时 `DSH_HOME`，不触碰真实 `~/.dsh`）与 `test/client.test.mjs`（客户端 10 项：拖拽连选纯函数 / 接线 5 项 + 最小 React hooks 桩挂载真实 Page 并驱动真实事件 5 项）；共 68 项，不启动真实浏览器。
 - 反馈问题时请附 `~/.dsh/cache/sessions-library/debug.log`。
 
 ## 许可

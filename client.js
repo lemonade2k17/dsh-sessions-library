@@ -15,6 +15,12 @@ window.__ModuleLoader__.load({
 
     /** Sessions shown per group before "view all". */
     const PREVIEW_LIMIT = 5
+    /** Movement in CSS pixels that turns a press on a session row into a drag. */
+    const SESSION_DRAG_THRESHOLD = 5
+    /** Distance from the list edge (CSS pixels) where a drag begins auto-scrolling. */
+    const SESSION_DRAG_SCROLL_EDGE = 56
+    /** Fastest auto-scroll step per animation frame (CSS pixels). */
+    const SESSION_DRAG_SCROLL_STEP = 18
     const SNAPSHOT_PATH = 'api/sessions-library/snapshot'
     const LOGS_PATH = 'api/sessions-library/logs'
     const LOGS_CLEAR_PATH = 'api/sessions-library/logs-clear'
@@ -359,6 +365,10 @@ window.__ModuleLoader__.load({
       '.sl-seg-btn:active { transform: scale(0.96); }',
       '.sl-seg-btn[data-active="true"] { background: color-mix(in srgb, currentColor 10%, Canvas); color: inherit;'
         + ' box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16); }',
+      // One-line hint for the drag gesture; it yields to the controls on narrow
+      // viewports without ever pushing them out of reach.
+      '.sl-drag-hint { flex: 0 0 auto; margin-left: auto; font-size: 11.5px; color: var(--sl-faint); white-space: nowrap; }',
+      '@media (max-width: 760px) { .sl-drag-hint { display: none; } }',
 
       // --- group card -------------------------------------------------------
       // Groups are cards: a single hairline holds a dozen rows together, which
@@ -408,9 +418,12 @@ window.__ModuleLoader__.load({
       // --- rows -------------------------------------------------------------
       '.sl-row { display: flex; align-items: center; gap: 8px; width: 100%; margin: 1px 0; padding: 7px 10px 7px 26px; border: none;'
         + ' border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 13px; text-align: left; cursor: pointer;'
+        + ' user-select: none; -webkit-user-select: none;'
         + ' transition: background-color 120ms ease, box-shadow 120ms ease; }',
       '.sl-row:hover { background: color-mix(in srgb, currentColor 5%, transparent); }',
       '.sl-row:active { background: color-mix(in srgb, currentColor 8%, transparent); }',
+      // Sweeping a range keeps a grabbing cursor across every row it crosses.
+      '.sl-root[data-row-dragging="true"] .sl-row { cursor: grabbing; }',
       // A checked row keeps an accent tint plus a left bar, so the selection is
       // still readable when the list is scrolled away from the checkboxes.
       '.sl-row[data-checked="true"] { background: color-mix(in srgb, var(--sl-accent) 13%, transparent);'
@@ -844,6 +857,55 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Resolve the inclusive range of visible session ids a drag sweep spans.
+     *
+     * @param {string[]} rowIds visible session ids in visual order.
+     * @param {string} anchorId session id where the press started.
+     * @param {string} currentId session id currently under the pointer.
+     * @returns {string[]} ids from either end to the other, or [] when an end is missing.
+     */
+    function dragSelectionRange(rowIds, anchorId, currentId) {
+      const anchorIndex = rowIds.indexOf(anchorId)
+      const currentIndex = rowIds.indexOf(currentId)
+      if (anchorIndex < 0 || currentIndex < 0) return []
+      const start = Math.min(anchorIndex, currentIndex)
+      const end = Math.max(anchorIndex, currentIndex)
+      return rowIds.slice(start, end + 1)
+    }
+
+    /**
+     * Apply a drag's target state to a contiguous range of visible sessions.
+     *
+     * Rows outside the range keep their state, and the incoming map is returned
+     * unchanged when the whole range already matches the target: moving across
+     * an unchanged row must not schedule a pointless re-render.
+     *
+     * @param {Record<string, boolean>} selection current selection map.
+     * @param {string[]} rowIds visible session ids in visual order.
+     * @param {string} anchorId session id where the press started.
+     * @param {string} currentId session id currently under the pointer.
+     * @param {boolean} target true to check the range, false to uncheck it.
+     * @returns {Record<string, boolean>} next selection map, or selection when unchanged.
+     */
+    function dragSelectionUpdate(selection, rowIds, anchorId, currentId, target) {
+      const ids = dragSelectionRange(rowIds, anchorId, currentId)
+      if (ids.length === 0) return selection
+      let next = null
+      for (const id of ids) {
+        if (target === true) {
+          if (selection[id] !== true) {
+            if (next === null) next = { ...selection }
+            next[id] = true
+          }
+        } else if (selection[id] === true) {
+          if (next === null) next = { ...selection }
+          delete next[id]
+        }
+      }
+      return next === null ? selection : next
+    }
+
+    /**
      * Build the page component with access to the plugin context.
      *
      * @param {object} ctx Client Cordis context.
@@ -862,6 +924,9 @@ window.__ModuleLoader__.load({
         const [expandedByFilter, setExpandedByFilter] = React.useState(loadExpandedGroups)
         const [showAll, setShowAll] = React.useState({})
         const [selected, setSelected] = React.useState({})
+        // True while a sweep across session rows is in progress; only the cursor
+        // and text-selection rules depend on it, the gesture itself lives in refs.
+        const [rowDragging, setRowDragging] = React.useState(false)
         const [view, setView] = React.useState('library')
         const [trash, setTrash] = React.useState([])
         const [trashPhase, setTrashPhase] = React.useState('idle')
@@ -959,6 +1024,17 @@ window.__ModuleLoader__.load({
         // starts at its own top instead of inheriting the previous list's
         // position (which makes the swap read as a content flash).
         const scrollRef = React.useRef(null)
+        // Drag-selection gesture over library session rows. Nothing is selected
+        // when a press starts: only crossing SESSION_DRAG_THRESHOLD makes it a
+        // drag, so a plain click keeps its old meaning (checkbox toggles, row opens).
+        const sessionDragRef = React.useRef(null)
+        const sessionDragFrameRef = React.useRef(0)
+        // A sweep still ends with one browser click on release. This guard makes
+        // that click a no-op so it neither opens the session nor toggles a row a
+        // second time; it is cleared when the next press starts (and after a short
+        // guard window) so a release outside the window cannot leak it.
+        const dragClickGuardRef = React.useRef(false)
+        const dragClickGuardTimerRef = React.useRef(null)
 
         React.useEffect(() => {
           let cancelled = false
@@ -1099,6 +1175,65 @@ window.__ModuleLoader__.load({
           const container = scrollRef.current
           if (container) container.scrollTop = 0
         }, [view])
+
+        // Pointer listeners for the drag-selection gesture. They stay attached
+        // for the page's lifetime and only act while sessionDragRef holds a press
+        // that began on a session row.
+        React.useEffect(() => {
+          const onMouseMove = (event) => {
+            const drag = sessionDragRef.current
+            if (!drag) return
+            if ((event.buttons & 1) !== 1) {
+              // The release happened outside the window (or the button was lost).
+              finishSessionDrag()
+              return
+            }
+            drag.clientX = event.clientX
+            drag.clientY = event.clientY
+            if (!drag.moved) {
+              const distance = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY)
+              if (distance < SESSION_DRAG_THRESHOLD) return
+              drag.moved = true
+              setRowDragging(true)
+              // Moving selects the anchor too; from here the target never flips.
+              applySessionDragRange(drag.anchorId, drag.anchorId, drag.target)
+            }
+            const hovered = sessionRowUnderPointer(event.clientX, event.clientY)
+            if (hovered !== null) applySessionDragRange(drag.anchorId, hovered, drag.target)
+            scheduleSessionDragAutoScroll()
+          }
+          const onMouseUp = () => finishSessionDrag()
+          const onBlur = () => finishSessionDrag()
+          // Leaving the window has no reliable mouseup (and no native mousemove
+          // outside it); end the gesture so auto-scroll cannot run on unattended.
+          const onMouseOut = (event) => {
+            if (event.relatedTarget === null) finishSessionDrag()
+          }
+          const onVisibility = () => {
+            if (document.visibilityState === 'hidden') finishSessionDrag()
+          }
+          window.addEventListener('mousemove', onMouseMove)
+          window.addEventListener('mouseup', onMouseUp)
+          window.addEventListener('blur', onBlur)
+          window.addEventListener('mouseout', onMouseOut)
+          document.addEventListener('visibilitychange', onVisibility)
+          return () => {
+            window.removeEventListener('mousemove', onMouseMove)
+            window.removeEventListener('mouseup', onMouseUp)
+            window.removeEventListener('blur', onBlur)
+            window.removeEventListener('mouseout', onMouseOut)
+            document.removeEventListener('visibilitychange', onVisibility)
+            if (sessionDragFrameRef.current !== 0) {
+              cancelAnimationFrame(sessionDragFrameRef.current)
+              sessionDragFrameRef.current = 0
+            }
+            sessionDragRef.current = null
+            if (dragClickGuardTimerRef.current !== null) {
+              clearTimeout(dragClickGuardTimerRef.current)
+              dragClickGuardTimerRef.current = null
+            }
+          }
+        }, [])
 
         // Every group, independent of the filter and the query.
         const allGroups = React.useMemo(() => {
@@ -1434,6 +1569,206 @@ window.__ModuleLoader__.load({
 
         function clearSelection() {
           setSelected({})
+        }
+
+        /**
+         * List the rendered library session rows in visual order.
+         *
+         * The range is resolved against the DOM, not against the group data:
+         * collapsed groups and a group's trimmed "view all" rows are not on
+         * screen, so a sweep can only cover what the pointer can actually cross.
+         *
+         * @returns {HTMLElement[]} rendered session rows carrying a session id.
+         */
+        function sessionRowsInDom() {
+          const root = rootRef.current
+          if (!root) return []
+          return Array.from(root.querySelectorAll('.sl-row[data-session-id]'))
+            .filter((row) => {
+              const id = row.getAttribute('data-session-id')
+              return typeof id === 'string' && id !== ''
+            })
+        }
+
+        /**
+         * Identify the session row under one viewport point.
+         *
+         * @param {number} clientX pointer x in viewport pixels.
+         * @param {number} clientY pointer y in viewport pixels.
+         * @returns {string|null} session id, or null when the point is not on a session row.
+         */
+        function sessionRowUnderPointer(clientX, clientY) {
+          const root = rootRef.current
+          if (!root) return null
+          let element = null
+          try {
+            element = document.elementFromPoint(clientX, clientY)
+          } catch {
+            element = null
+          }
+          if (!element || !root.contains(element)) return null
+          const row = typeof element.closest === 'function' ? element.closest('.sl-row[data-session-id]') : null
+          if (!row || !root.contains(row)) return null
+          const id = row.getAttribute('data-session-id')
+          return typeof id === 'string' && id !== '' ? id : null
+        }
+
+        /**
+         * Apply a drag's target state to the swept range of visible sessions.
+         *
+         * When the pointer is over no row (a group header or the list padding)
+         * only the anchor is applied, so the drag that began on it still has an
+         * effect and the range grows again as soon as another row is reached.
+         *
+         * @param {string} anchorId row where the press began.
+         * @param {string|null} currentId row under the pointer, or null.
+         * @param {boolean} target true to check the range, false to uncheck it.
+         * @returns {void}
+         */
+        function applySessionDragRange(anchorId, currentId, target) {
+          const rowIds = sessionRowsInDom().map((row) => row.getAttribute('data-session-id'))
+          const current = currentId === null ? anchorId : currentId
+          setSelected((selection) => dragSelectionUpdate(selection, rowIds, anchorId, current, target))
+        }
+
+        /**
+         * Arm a possible drag gesture on one session row.
+         *
+         * The anchor's opposite state becomes the drag target and stays fixed for
+         * the whole gesture: sweeping from an unchecked row selects, sweeping from
+         * a checked one unselects. Selection is not touched before the pointer has
+         * moved far enough to count as a drag.
+         *
+         * @param {string} sessionId anchor session id.
+         * @param {MouseEvent} event pointer-down event of the row.
+         * @returns {void}
+         */
+        function beginSessionDrag(sessionId, event) {
+          if (event.button !== 0) return
+          if (sessionDragFrameRef.current !== 0) {
+            cancelAnimationFrame(sessionDragFrameRef.current)
+            sessionDragFrameRef.current = 0
+          }
+          sessionDragRef.current = {
+            anchorId: sessionId,
+            target: selected[sessionId] !== true,
+            startX: event.clientX,
+            startY: event.clientY,
+            clientX: event.clientX,
+            clientY: event.clientY,
+            moved: false,
+          }
+          // A fresh press is never the click a previous sweep suppressed.
+          if (dragClickGuardTimerRef.current !== null) {
+            clearTimeout(dragClickGuardTimerRef.current)
+            dragClickGuardTimerRef.current = null
+          }
+          dragClickGuardRef.current = false
+        }
+
+        /**
+         * End the gesture on release, lost focus or a page unmount.
+         *
+         * @returns {void}
+         */
+        function finishSessionDrag() {
+          const drag = sessionDragRef.current
+          if (!drag) return
+          sessionDragRef.current = null
+          if (sessionDragFrameRef.current !== 0) {
+            cancelAnimationFrame(sessionDragFrameRef.current)
+            sessionDragFrameRef.current = 0
+          }
+          if (drag.moved) {
+            setRowDragging(false)
+            suppressDragClick()
+          }
+        }
+
+        /**
+         * Swallow the single click the browser emits right after a sweep.
+         *
+         * @returns {void}
+         */
+        function suppressDragClick() {
+          dragClickGuardRef.current = true
+          if (dragClickGuardTimerRef.current !== null) clearTimeout(dragClickGuardTimerRef.current)
+          // Long enough to cover the click that follows mouseup, and short
+          // enough that a release with no click (outside the window) cannot
+          // leave the guard behind; the next press clears it anyway.
+          dragClickGuardTimerRef.current = setTimeout(() => {
+            dragClickGuardRef.current = false
+            dragClickGuardTimerRef.current = null
+          }, 600)
+        }
+
+        /**
+         * Consume the guard for the post-drag click.
+         *
+         * @returns {boolean} true when this click belongs to the finished drag.
+         */
+        function dragClickSuppressed() {
+          if (dragClickGuardRef.current !== true) return false
+          dragClickGuardRef.current = false
+          if (dragClickGuardTimerRef.current !== null) {
+            clearTimeout(dragClickGuardTimerRef.current)
+            dragClickGuardTimerRef.current = null
+          }
+          return true
+        }
+
+        /**
+         * Scroll the list while a drag rests near its top or bottom edge.
+         *
+         * The step grows with the distance into the edge zone (1-18 px per
+         * animation frame). After each scroll the row now under the stationary
+         * pointer is applied to the drag target, so a long list can be swept
+         * without releasing the button.
+         *
+         * @returns {void}
+         */
+        function stepSessionDragAutoScroll() {
+          sessionDragFrameRef.current = 0
+          const drag = sessionDragRef.current
+          const scroller = scrollRef.current
+          if (!drag || drag.moved !== true || !scroller) return
+          const rect = scroller.getBoundingClientRect()
+          let delta = 0
+          if (drag.clientY >= rect.top && drag.clientY < rect.top + SESSION_DRAG_SCROLL_EDGE) {
+            delta = -Math.ceil(
+              ((rect.top + SESSION_DRAG_SCROLL_EDGE - drag.clientY) / SESSION_DRAG_SCROLL_EDGE)
+                * SESSION_DRAG_SCROLL_STEP,
+            )
+          } else if (drag.clientY <= rect.bottom && drag.clientY > rect.bottom - SESSION_DRAG_SCROLL_EDGE) {
+            delta = Math.ceil(
+              ((drag.clientY - (rect.bottom - SESSION_DRAG_SCROLL_EDGE)) / SESSION_DRAG_SCROLL_EDGE)
+                * SESSION_DRAG_SCROLL_STEP,
+            )
+          }
+          if (delta === 0) return
+          const before = scroller.scrollTop
+          scroller.scrollTop = before + delta
+          if (scroller.scrollTop === before) return
+          const hovered = sessionRowUnderPointer(drag.clientX, drag.clientY)
+          if (hovered !== null) applySessionDragRange(drag.anchorId, hovered, drag.target)
+          sessionDragFrameRef.current = requestAnimationFrame(stepSessionDragAutoScroll)
+        }
+
+        /**
+         * Start the auto-scroll loop when the pointer is inside an edge zone.
+         *
+         * @returns {void}
+         */
+        function scheduleSessionDragAutoScroll() {
+          const drag = sessionDragRef.current
+          const scroller = scrollRef.current
+          if (!drag || drag.moved !== true || !scroller || sessionDragFrameRef.current !== 0) return
+          const rect = scroller.getBoundingClientRect()
+          const nearTop = drag.clientY >= rect.top && drag.clientY < rect.top + SESSION_DRAG_SCROLL_EDGE
+          const nearBottom = drag.clientY <= rect.bottom && drag.clientY > rect.bottom - SESSION_DRAG_SCROLL_EDGE
+          if (nearTop || nearBottom) {
+            sessionDragFrameRef.current = requestAnimationFrame(stepSessionDragAutoScroll)
+          }
         }
 
         function changeFilter(value) {
@@ -2873,7 +3208,7 @@ window.__ModuleLoader__.load({
               style: checkboxStyle(state),
               onClick: (event) => {
                 event.stopPropagation()
-                onToggle()
+                onToggle(event)
               },
               onKeyDown: (event) => {
                 if (event.key !== 'Enter' && event.key !== ' ') return
@@ -2908,20 +3243,42 @@ window.__ModuleLoader__.load({
             {
               key: session.id,
               className: 'sl-row',
+              'data-session-id': session.id,
               // Selection is painted by the stylesheet so hover can still win.
               'data-checked': checked ? 'true' : 'false',
               role: 'button',
               tabIndex: 0,
               style: rowStyleForSession,
               title: session.cwd || session.id,
-              onClick: () => openSession(session.id),
+              onClick: () => {
+                if (dragClickSuppressed()) return
+                openSession(session.id)
+              },
+              onMouseDown: (event) => {
+                if (event.button !== 0) return
+                const target = event.target
+                // A row's own buttons (取消归档) keep their click; the checkbox is
+                // deliberately not excluded so a sweep can also start on it.
+                if (target && typeof target.closest === 'function'
+                  && target.closest('button, a, input, textarea, select')) return
+                beginSessionDrag(session.id, event)
+              },
               onKeyDown: (event) => {
                 if (event.key !== 'Enter' && event.key !== ' ') return
                 event.preventDefault()
                 openSession(session.id)
               },
             },
-            renderCheckbox(checked ? 'all' : 'none', () => toggleSession(session.id), `勾选 ${title}`),
+            renderCheckbox(
+              checked ? 'all' : 'none',
+              (event) => {
+                // A sweep ends with a click on the checkbox only when press and
+                // release land on it; that click must not toggle the row again.
+                if (event && event.type === 'click' && dragClickSuppressed()) return
+                toggleSession(session.id)
+              },
+              `勾选 ${title}`,
+            ),
             h('span', { style: sessionTitleStyle }, title),
             badges,
             session.archived
@@ -5106,6 +5463,14 @@ window.__ModuleLoader__.load({
             h(Icon, { name: 'expand', size: 14 }),
             anyOpen ? '全部收起' : '全部展开',
           ),
+          h(
+            'span',
+            {
+              className: 'sl-drag-hint',
+              title: '按住任意会话行或复选框上下拖动，可连续勾选 / 取消；单击行仍是打开会话',
+            },
+            '按住拖动可连续勾选',
+          ),
         )
 
         const trashControls = h(
@@ -5277,7 +5642,7 @@ window.__ModuleLoader__.load({
 
         return h(
           'div',
-          { className: 'sl-root', ref: rootRef },
+          { className: 'sl-root', ref: rootRef, 'data-row-dragging': rowDragging ? 'true' : undefined },
           h('style', null, CSS),
           h(
             'header',
@@ -5860,7 +6225,7 @@ window.__ModuleLoader__.load({
     // The remaining inline styles here carry geometry only; colour, hover and
     // motion decisions live in the stylesheet so every state stays reachable.
 
-    return {
+    const plugin = {
       name: 'dsh-sessions-library',
       inject: ['slots'],
       apply(ctx) {
@@ -5881,5 +6246,11 @@ window.__ModuleLoader__.load({
         )
       },
     }
+    // The Node test harness (test/client.test.mjs) sets this flag before loading
+    // the module; the browser build never exposes the pure helpers.
+    if (typeof window !== 'undefined' && window.__DSH_SESSIONS_LIBRARY_CLIENT_TEST__ === true) {
+      plugin.__test = { dragSelectionRange, dragSelectionUpdate }
+    }
+    return plugin
   },
 })
