@@ -26,6 +26,7 @@
 
 - 0.8.0 已在当前运行中的 DSH 0.4.0-alpha.1 上完成实机热加载验证（2026-12-24 10:52，Asia/Shanghai；将 0.8.0 包装入 desktop profile 后触发 profile 重新组合，未重启 DSH）：`debug.log` 出现 `[boot] plugin activated` 与 `route registered 19`（02:52:35Z）；同轮自检 `workspaces follow:ok items=17`、`persisted ok items=177`、`summaries controller:ok items=177`、`end ok workspaces=17 sessions=177 archived=48`（02:52:38Z）；`last-snapshot.json` 有 17 个工作区、7 个未分组会话，总计 177 个会话 / 归档 48；Client 侧 `sidebar.panellist` 插槽中 `dsh-sessions-library` 注册的 `sessions-library` 为 active=true。实时 `Config.listConfigs name=dsh-sessions-library` 已有 1 条条目。
 - 实机验证覆盖 Host 启动、路由注册、快照自检与 Client 侧边栏注册；浏览器内的导入 / 导出 / 回收站交互未逐按钮人工点验，仅由回归测试覆盖。旧版 0.2.x / 0.3.x 未重新实机，仅回归测试覆盖。
+- 最终制品安装后于 2026-12-24 11:00（Asia/Shanghai）再次热加载复核（未重启 DSH，加载的是 desktop profile 内最终安装文件；`index.js` 内容哈希与工作树一致，mtime 11:00:34，03:00:38Z 被加载）：`debug.log` 出现 `[boot] plugin activated` 与 `route registered 19`；03:00:40–41Z 自检 `workspaces follow:ok items=17`、`persisted ok items=177`、`summaries controller:ok items=177`、`end ok workspaces=17 sessions=177 archived=48`；`last-snapshot.json` 17 个工作区 / 7 个未分组会话 / 总计 177 / 归档 48；Client 侧 `sidebar.panellist` 的 `sessions-library` 仍为 active=true；`Config.listConfigs name=dsh-sessions-library` 仍有 1 条条目，无 error / fail 记录。
 
 ### 已知限制
 
