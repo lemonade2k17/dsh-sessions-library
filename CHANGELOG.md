@@ -571,6 +571,7 @@ bundle 行列表为空，重启后侧边栏不再出现「会话库」；这一�
 | 0.7.8 | `v0.7.8` | `4ea37e5` | 2026-12-21 | `release/v0.7.8/dsh-sessions-library-0.7.8.tgz`（141,392） | `e61c8364adb1d1ca137346062a8daeec168021b4a62d91c8b9562b6634c38965` |
 | 0.7.9 | `v0.7.9` | `2082784` | 2026-12-21 | `release/v0.7.9/dsh-sessions-library-0.7.9.tgz`（145,877） | `1245a3ae40aa67008bad88c442ed80deae8a39db1be87561d070f46e4a8356ea` |
 | 0.7.10 | `v0.7.10` | `cd9d022` | 2026-12-21 | `release/v0.7.10/dsh-sessions-library-0.7.10.tgz`（147,256） | `6e83e0e3c04d6df5dc2d7925c2bd5336d06e11d4349ce90ee97f86fcc9bc8902` |
+| 0.8.0 | `v0.8.0` | `f2bcbde` | 2026-12-24 | `release/v0.8.0/dsh-sessions-library-0.8.0.tgz`（150,180） | `f79d91eedcbbe9f31cd4086e7c95e9aaae84b8a9f975af301805618df0412739` |
 
 > 之后的提交（例如文档修订）不移动已发布的标签；需要新基线时再升版本、打标签、重打包并在此表追加一行。
 
