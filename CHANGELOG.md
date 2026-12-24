@@ -6,6 +6,33 @@
 
 （暂无）
 
+## [0.8.0] - 2026-12-24
+
+### 修复
+
+- **DSH 0.4.0-alpha.1 无法加载**：`engines.dsh` 上界由 `<0.4.0-0` 放宽为 `<0.5.0-0`（仍排除 `0.5.0-0` 及之后的预发布 / 正式版）；`dsh.compatibility.dshReleases` 登记 `0.4.0-alpha.1: compatible`（仅第三方声明字段，不参与 DSH 预检）。根因是 DSH 兼容性预检使用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })`，`0.4.0-alpha.1` 被旧上界排除。
+- **工作区主目录（DSH 0.4 API 变更）**：0.4 移除了 `Workspace.path`，主目录改由工作区默认环境提供。新增 `workspaceMainDirectoryOf`：优先旧 `workspace.path`，否则取 `workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)`，再退回 `environments.get(id).resources` 中第一个 `kind: "dir"` 资源。该解析接入 `listWorkspacesSafe`、`readWorkspaceBaseline` 的 registry 回退、导入预检本地路径映射、导入 / 收养 / 回收站恢复的 cwd（current working directory，当前工作目录）与项目目录键，以及工作区文件导出与恢复。
+- **工作区存储 v3 与 follow 基线**：`readWorkspaceBaseline` 的 registry 回退改读经主目录解析后的工作区列表；`normalizeBaseline` 在 follow 基线缺少 `WorkspaceView.path` 时用 `environments[].resources` 回填（0.4 的 `WorkspaceView.path` 仍在，优先直接使用）；`global.archivedSessionIds` / `global.pinnedSessionIds` 在 v3 存储中仍直接可读并补了测试。
+- **DSH 0.4 单工作区归属**：0.4 起一个会话只能被一个工作区记账，重复挂到别的工作区会抛 `WorkspaceSessionOwnedError`。`selectAttachTargets` 现按映射顺序去重、跳过不可用目标（不存在或没有 `attachSession`），只选择第一个可用工作区；其余可用目标与不可用目标分别生成结果警告（包含实际归入 id 与被忽略 / 不可用 id）。同时修复归档副本收养路径丢失「已忽略其余目标」警告的问题。旧版注册表（没有 `environments.mainDirectory`）仍保留多目标归属。
+- **`environment/change` 事件**：DSH 0.4 新增的会话环境事件由插件按帧原样保留 / 搬运，不改写、不移除；只改写首帧 header 的 `cwd`。合成日志样例覆盖了附件扫描与首帧改写后事件帧字节不变。
+
+### 测试
+
+- Host 回归由 58 项增至 68 项（新增 10 项）：0.4 工作区主目录解析与 resources 兜底、`selectAttachTargets` 首个可用目标与旧分支、v3 存储回退及归档 / 置顶集合、follow 基线 environments 回填、工作区文件恢复到 env 主目录、导入预检按 env 主目录映射且同名目录取首个、导入单归属与 cwd 改写（含 `environment/change` 非 header 帧字节不变）、归档副本收养的单归属警告、首个目标已删除时回退下一个可用目标、回收站恢复的多目标警告与不可用提示。Client 15 项未改动，两套合计 83 项。
+- `npm run check` exit 0；`npm test` 在 CLI Node v24.19.0 与 Electron Node v24.22.3 下均通过（68/68 + 15/15）。
+- 用 DSH 自带 `semver` 实测范围：`0.2.1-rc.3`、`0.3.0-rc.2`、`0.3.0-rc.4`、`0.4.0-alpha.0`、`0.4.0-alpha.1`、`0.4.0-rc.1`、`0.4.0`、`0.4.9` 接受；`0.5.0-alpha.1`、`0.5.0`、`0.6.0` 拒绝；旧范围拒绝 `0.4.0-alpha.1`。
+
+### 验证
+
+- 0.8.0 已在当前运行中的 DSH 0.4.0-alpha.1 上完成实机热加载验证（2026-12-24 10:52，Asia/Shanghai；将 0.8.0 包装入 desktop profile 后触发 profile 重新组合，未重启 DSH）：`debug.log` 出现 `[boot] plugin activated` 与 `route registered 19`（02:52:35Z）；同轮自检 `workspaces follow:ok items=17`、`persisted ok items=177`、`summaries controller:ok items=177`、`end ok workspaces=17 sessions=177 archived=48`（02:52:38Z）；`last-snapshot.json` 有 17 个工作区、7 个未分组会话，总计 177 个会话 / 归档 48；Client 侧 `sidebar.panellist` 插槽中 `dsh-sessions-library` 注册的 `sessions-library` 为 active=true。实时 `Config.listConfigs name=dsh-sessions-library` 已有 1 条条目。
+- 实机验证覆盖 Host 启动、路由注册、快照自检与 Client 侧边栏注册；浏览器内的导入 / 导出 / 回收站交互未逐按钮人工点验，仅由回归测试覆盖。旧版 0.2.x / 0.3.x 未重新实机，仅回归测试覆盖。
+
+### 已知限制
+
+- 工作区主目录只取默认环境的第一个 `kind: "dir"` 资源；同一环境的其他目录不参与工作区文件导出 / 导入 / 恢复。多个工作区共享一个目录时，导入预检默认匹配注册表里的首个工作区。
+- `environment/change` 事件原样搬运，跨机导入 / 映射后历史事件仍指向源环境的 environment id（环境标识符）；环境自身属于工作区注册表，不随包迁移。DSH 0.4 继续该会话时是否会按旧事件跟随环境尚未实机验证，插件不重写或移除该事件。
+- 0.4 的单归属只让第一个可用目标获得会话；源清单映射到多个工作区的剩余目标不再挂载（结果中警告）。旧 DSH 的多目标兼容分支只由回归测试覆盖。
+
 ## [0.7.10] - 2026-12-21
 
 ### 新增

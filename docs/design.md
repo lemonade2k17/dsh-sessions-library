@@ -1,8 +1,8 @@
 # 会话库 / 会话迁移插件 设计文档
 
-- 版本：v0.7.10
-- 日期：2026-12-21
-- 状态：已实现并作为基线发布（`v0.7.10`）；2026-12-21 按 0.7.10 实现校对
+- 版本：v0.8.0
+- 日期：2026-12-24
+- 状态：已实现并作为基线发布（`v0.8.0`）；2026-12-24 按 0.8.0 实现校对
 - 工作目录：`C:\Users\ktypc\Desktop\dsh-sessions-migration`
 
 > 本文档描述**当前实现**，不是初始设计草案。早期草案里的 Phase A/B/C 划分、`previewLimit` 等配置项已被实际实现取代。
@@ -31,15 +31,17 @@
 - 布局：`--<规范化 cwd>--/<session-id>/session.v4.jsonl.zstd`
 - 物理格式：多个独立 zstd 帧拼接；第一帧只含 header，之后每批追加一帧。Node 的 zstd 同步 API 只解第一个帧，插件按帧循环解压。
 - header 字段：`type="session"`、`version`、`id`、`createdAt`、`cwd`，可选 `parentSession`、`origin="subagent"`、`agentPreset`
-- **同一会话目录可能同时存在多份格式日志**（`session.jsonl.zstd`、`session.v3.jsonl.zstd`、`session.v4.jsonl.zstd`…）。改写 cwd 时必须按 `v4 > v3 > 原始` 择优定位当前格式文件，并改写**全部**日志——只改第一个文件会让导入会话的 cwd 校验失败（0.4.0 修复）。
+- DSH 0.4 起会话事件新增 `environment/change`（记录会话跟随的环境 id）；插件只把它当不透明帧保留 / 搬运，不改写或移除。改写 cwd 时只替换首帧 header，后续所有事件帧字节不变（缺少附件时的降级重写只针对引用附件的事件）。
+- **同一会话目录可能同时存在多份格式日志**（`session.jsonl.zstd`、`session.v3.jsonl.zstd`、`session.v4.jsonl.zstd`…）。改写 cwd 时必须按 `v4 > v3 > 原始` 择优定位当前格式文件，并改写**全部**日志——只改第一个文件会让导入会话的 cwd 校验失败（插件 0.4.0 修复）。
 - `projectKey(cwd)`：`/`、`\`、`:` 合并成单个 `-`；`[A-Za-z0-9._-]` 原样保留；其它字符写成 `~XXXX`；结果形如 `--C-Users-ktypc-Desktop-Misc--`。
 
 ### 2.2 工作区注册表
 
 - 文件：`$DSH_HOME/storages/workspace.json`
-- 结构：`global.workspaceIds`（顺序）、`global.archivedSessionIds` / `global.pinnedSessionIds`、`tables.workspaces[id] = { path, title, sessionIds[], createdAt, updatedAt }`
-- 路径唯一性以 `fs.realpath` 规范路径为准；注册表保存的 `path` 已是规范形式
-- 归属规则：会话在**创建时**按 cwd 附着；启动时不重扫
+- 结构（DSH 0.4 / workspace 存储 v3）：`global.workspaceIds`（顺序）、`global.archivedSessionIds` / `global.pinnedSessionIds`、`tables.workspaces[id] = { title, defaultEnvironmentId, sessionIds[], createdAt, updatedAt }`、`tables.environments[id] = { resources: [{ kind: "dir", path }, ...], ... }`；`tables.workspaces` 不再保存 `path`。
+- 主目录解析：DSH 0.4 用 `workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)`（同步）取工作区默认环境的主目录；插件在它缺失 / 抛错时退回 `environments.get(id).resources` 中第一个 `kind: "dir"` 资源。旧版 DSH 仍用 `Workspace.path`；是否采用 0.4 的归属规则以 registry 是否提供 `environments.mainDirectory` 判定。
+- 归属规则：DSH 0.4 的 `attachSession` 不再按 cwd 校验成员，且**一个会话只能被一个工作区记账**（重复挂到别的工作区抛 `WorkspaceSessionOwnedError`，同一工作区重复挂载幂等）；多个工作区可共享同一主目录，`resolveByPath` 取注册表顺序的首个。旧版 DSH（<0.4）仍是创建时按 cwd 附着、启动时不重扫。
+- 插件导入时仍会把日志 header 的 `cwd` 改写为映射目标的主目录；0.4 下它不再是归属条件，但仍是会话起始目录、项目目录键与工作区文件恢复的落点依据。
 
 ### 2.3 附件
 
@@ -56,7 +58,7 @@
 ### 2.5 硬约束
 
 1. **持久化层没有删除 API**，删除/移动/覆盖都是文件级操作，路径校验与安全防护由插件承担。
-2. **标题在日志里**（log-backed），随日志迁移；**工作区归属、置顶、归档状态不在日志里**，跨机必然丢失，因此导入包需要自带清单，并在导入后用官方服务重新挂载。
+2. **标题在日志里**（log-backed），随日志迁移；**工作区归属、置顶、归档状态不在日志里**，跨机必然丢失，因此导入包需要自带清单，并在导入后用官方服务重新挂载。DSH 0.4 的 `environment/change` 事件只记录环境 id（Identifier，标识符），环境本身仍属于工作区注册表、不随包迁移；0.4 的「单会话单工作区」约束意味着多目标映射只能把会话归入第一个可用目标（见 §9.6）。
 3. **打开中的会话占用会话文件**，删除要等 Host 重启（见 §8.2）。
 
 ### 2.6 桌面外壳与 Host 的关系（决定"能不能重启"）
@@ -72,7 +74,7 @@
 - `sidebar.panellist` 注册一行：图标 + 「会话库」
 - `main` 注册同 key 的页面
 
-### 3.2 布局（0.4.0）
+### 3.2 布局（插件 0.4.0 起）
 
 ```text
 ┌ 会话库   [状态摘要]                          [刷新] [回收站] [操作日志] ┐
@@ -125,7 +127,7 @@
 |---|---|
 | 会话列表 + header | `ctx.sessionPersistence.list()` |
 | 标题 | `ctx.sessionQuery.readTitleSnapshots(ids)` 批量读取 |
-| 工作区名/路径/顺序 | `ctx.workspaceRegistry.list()` 或 `workspaceController.follow()` 基线 |
+| 工作区名/路径/顺序 | `workspaceController.follow()` 基线（0.4 的 `WorkspaceView` 仍带 `path`，缺省时由 `environments[].resources` 回填）；回退 `ctx.workspaceRegistry.list()`（0.4 经默认环境解析主目录） |
 | 归档 / 置顶集合 | 基线快照 |
 | 最后活动时间 | 控制器摘要，缺失时回退 header.createdAt |
 
@@ -181,7 +183,7 @@ attachments/v1/objects|files/…               # 0.5.0 起：会话附件对象�
 1. `import-list`：扫描目录列出候选 ZIP
 2. `import-preflight`：解析清单 → 逐会话判定冲突（`exists` / `archived` / `pending` / `missing`）、父会话完整性、逐工作区的会话数与**文件数与体积**
 3. 用户在预览里为每个源工作区选择目标工作区（默认：本机存在同路径则自动选中，否则「未分组」），并选择冲突策略
-4. `import-run`：恢复附件（含别名重建与可用性判定）→ 逐会话落盘 → 改写日志头 cwd → 挂到目标工作区并置顶 → 记录操作日志 → 最后恢复工作区文件；收养本地归档副本在同一循环内处理（取消归档、迁移/改写 cwd、挂载、记 `adopt`）
+4. `import-run`：恢复附件（含别名重建与可用性判定）→ 逐会话落盘 → 改写日志头 cwd → 挂到目标工作区并置顶（DSH 0.4：只挂第一个可用目标，其余目标警告）→ 记录操作日志 → 最后恢复工作区文件；收养本地归档副本在同一循环内处理（取消归档、迁移/改写 cwd、挂载、记 `adopt`）
 
 ### 6.2 冲突策略（工作区文件）
 
@@ -201,13 +203,14 @@ attachments/v1/objects|files/…               # 0.5.0 起：会话附件对象�
 - 预览阶段会在「映射为未分组 + 该工作区带文件」时显示橙色提示，选定目标工作区后提示消失；
 - 补导技巧：重新导入同一包并选目标工作区——会话因 id 已存在被跳过，文件会正常写入。
 
-### 6.4 会话挂载的可见性竞态（0.4.0 修复）
+### 6.4 会话挂载的可见性竞态与 DSH 0.4 单归属
 
 `workspace.attachSession(id)` 会通过持久化列表校验会话是否存在。导入刚写完文件时该列表可能落后一次刷新，调用抛错且异常曾被静默吞掉，会话永久停在未分组。现在的做法：
 
 1. 轮询持久化列表直到能看到新会话（最多 3 秒）再 attach；
 2. 失败后等 1.5 秒重试一次；
 3. 仍失败写 `[import] attach-fail` 日志，并作为警告出现在导入结果里。
+4. DSH 0.4 的 `attachSession` 不再用 cwd 决定归属，但一个会话只能属于一个工作区。`selectAttachTargets` 先按 `registry.get(id)` 与 `attachSession` 是否存在过滤目标，取第一个可用项；其余可用项（`dropped`）和不可用项（`unavailable`）分别写入结果 `warning`（实际归入 id + 被忽略 id / 不可用 id）。导入、归档副本收养、回收站恢复共用此选择与警告逻辑；0.4 下 `cwd` 改写仍保留，用于起始目录、项目目录键和文件落点。旧版 registry 保留多目标挂载。
 
 ### 6.5 安全
 
@@ -266,6 +269,7 @@ attachments/v1/objects|files/…               # 0.5.0 起：会话附件对象�
 | 2026-12-21 | 0.7.8 | 导入附件按 SHA-256 判可读与 failedHashes；入口日志不完整纳入清理计划；partial 计数；附件库枚举完整性；孤儿预算防饿死；签名精度；ZIP CRC32；导出预检 pending |
 | 2026-12-21 | 0.7.9 | 会话库左键按住拖动连续勾选（可见行区间、锚点取反、边缘自动滚动、拖动后点击抑制、单击语义不变）；新增客户端测试 |
 | 2026-12-21 | 0.7.10 | 拖选扩展到工作区标题（整组，当前筛选范围内含折叠/隐藏行）与回收站家族卡片（跨 bucket、按钮排除、折叠 bucket 不参与）；统一选择项 + target 语义与点击守护 |
+| 2026-12-24 | 0.8.0 | 兼容 DSH 0.4.0-alpha.1：放宽 engines.dsh；工作区主目录改由 environments 解析并兼容旧 path；v3 存储回退 / follow 基线回填；单归属只挂首个可用目标并补齐警告；`environment/change` 原样保留 |
 
 ### 9.1 0.7.0 的行为约定
 
@@ -315,6 +319,16 @@ attachments/v1/objects|files/…               # 0.5.0 起：会话附件对象�
 - **视觉与提示**：根节点 `data-selection-dragging="true"`；抓取光标作用于 `.sl-row`、库组标题 `.sl-group-head[data-group-id]`、`.sl-trash-family`（回收站 bucket 标题不变）；`.sl-group-head, .sl-trash-family` 禁用文本选择；库工具栏提示的 title 说明工作区标题也可拖；回收站复选框 label 为「选择该回收站条目（可按住拖动连续勾选）」。
 - **测试**：`npm test` 依次运行 `test/host.test.mjs`（Host 58 项）与 `test/client.test.mjs`（客户端 15 项：纯函数 / 接线 5 项 + 最小 React hooks 桩与合成 DOM 挂载真实 Page、驱动真实事件处理器 10 项）；`npm run check` 对四文件做语法检查。客户端测试不启动浏览器、不触碰真实 `~/.dsh`。
 
+### 9.6 0.8.0 的 DSH 0.4 兼容约定
+
+- **兼容范围**：`engines.dsh = ">=0.2.1-rc.3 <0.5.0-0"`。DSH 0.4 用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })` 校验，因此 `0.4.0-alpha.1` / `0.4.0-rc.1` / `0.4.0` 均接受，`0.5.0-alpha.1` 起拒绝。`dsh.compatibility.dshReleases` 只是第三方声明，DSH 实际只读 `engines.dsh`。
+- **主目录解析优先级**：非空 `workspace.path` → `registry.environments.mainDirectory(defaultEnvironmentId)` → `registry.environments.get(defaultEnvironmentId).resources` 中第一个 `kind === "dir"` 的 `path` → `''`。`listWorkspacesSafe` 返回 `{ id, title, path, sessionIds }`；`normalizeBaseline` 同时用基线的 `environments[].resources` 为缺 `path` 的 `WorkspaceView` 回填。所有导出 / 导入 / 恢复路径都经此解析，不再直接读 `workspace.path`。
+- **单归属目标选择**：只有 registry 具有 `environments.mainDirectory` 才启用 0.4 规则。目标按映射 / 清单顺序去重，过滤掉 `registry.get(id)` 不存在或无 `attachSession` 的项；只挂第一个可用项。`dropped` 是其余可用项，`unavailable` 是不可用项；警告文案含实际归入 id、被忽略 id 或不可用 id。导入 / 收养 / 恢复仍按 `imported` / `adopted` / `restored` 计数（不因忽略目标而计入 failed），`workspaceIds` 只列实际挂上的 id。旧 registry 返回全部目标，保留多目标归属。
+- **v3 存储与回退**：follow 基线仍是首选（0.4 仍提供 `WorkspaceView.path`）；follow 不可用时 `readWorkspaceBaseline` 经 `listWorkspacesSafe(registry)` 生成 items，并直接读取 `global.archivedSessionIds` / `global.pinnedSessionIds`，v3 结构下仍有效。
+- **`environment/change`**：日志中的该事件是 0.4 新增的事件类型，插件不改写、不重新生成、不移除；首帧 cwd 改写只重压缩首帧，其余帧原字节保留（附件缺失降级只替换引用缺失附件的事件内容）。跨机导入或映射后，历史事件里的 environment id 仍指向源环境；环境注册表不随包迁移。0.4 继续该会话时是否跟随旧环境未实机验证，列为已知限制。
+- **测试**：`npm test` 运行 Host 68 项 + Client 15 项（共 83 项）。Host 新增 10 项覆盖上述主目录 / v3 回退 / follow 回填 / 导入预检 / 导入 / 收养 / 回收站恢复 / 单归属首目标回退与警告 / `environment/change` 帧保留；Client 15 项未改。`npm run check` 对四个文件做语法检查；CLI Node v24.19.0 与 Electron Node v24.22.3 均通过。客户端测试不启动浏览器、不触碰真实 `~/.dsh`。
+- **实机验证**：2026-12-24 在运行中的 DSH 0.4.0-alpha.1 上将 0.8.0 安装到 desktop profile 并触发 profile 重组合（HMR 热加载，未重启 DSH）：`plugin activated`、`route registered 19`；自检 `follow:ok items=17`、`persisted ok items=177`、`summaries controller:ok items=177`、`end ok workspaces=17 sessions=177 archived=48`；`last-snapshot.json` 有 17 个工作区 / 7 个未分组会话 / 总计 177 / 归档 48；Client 的 `sidebar.panellist` 插槽中 `sessions-library` 条目 `active: true`。浏览器内交互操作未逐按钮人工点验，旧版 0.2.x / 0.3.x 未重新实机。
+
 ## 10. 已知限制与后续
 
 | 限制 | 说明 / 可能的下一步 |
@@ -329,3 +343,7 @@ attachments/v1/objects|files/…               # 0.5.0 起：会话附件对象�
 | 队列并发 | 单 Host 进程内已避免快照覆盖；多实例共用 `DSH_HOME` 时队列与索引缓存仍无文件锁（0.7.8 不做）。flush 的 await 期间若恰好被恢复，会话不会被移动，但可能已失去工作区分组 |
 | 拖拽连选范围 | 会话库的可见会话行与工作区标题（整组按当前筛选的 `group.sessions`，含折叠 / 未「查看全部」隐藏行，不含被筛掉的归档或搜索未命中的会话）+ 回收站当前展开可见的家族卡片（折叠 bucket 内不渲染的不参与）。仍不支持操作日志、回收站 bucket 标题、触屏、Shift 区间点击、键盘范围选择与鼠标框选；折叠组自身的行不渲染但可通过标题整组选中 |
 | 大工作区全量打包 | 去掉内置排除后由用户自行勾选；上限 200 MB / 5000 文件 |
+| DSH 0.4 多目录环境与共享目录 | 主目录只取默认环境的第一个 `dir` 资源，其他目录不参与工作区文件导出 / 导入 / 恢复；多个工作区共享主目录时，导入预检按注册表首个匹配（与 `resolveByPath` 一致） |
+| DSH 0.4 单会话单工作区与 `environment/change` | 一个会话只归入第一个可用目标，其余可用目标被忽略、不可用目标跳过，均在结果 warning 中说明；旧包多目标清单不能全部恢复归属；`environment/change` 事件原样保留，跨机后仍指向源环境 id，0.4 继续会话时是否跟随旧环境尚未实机验证 |
+| 旧 DSH 兼容分支 | `<0.4` 的 `workspace.path` 与多目标分支由回归测试覆盖，但 0.8.0 未在 0.2.x / 0.3.x 旧版重新实机；旧标签与旧制品保持不变 |
+| DSH 0.4 浏览器交互点验 | 实机确认 Host 启动、19 条路由、快照自检和 Client 侧边栏插槽注册；导入 / 导出 / 回收站等界面流程仅在自动回归与桩测试中验证，未在浏览器里逐项人工点击 |

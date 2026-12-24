@@ -38,6 +38,13 @@ const {
   buildAttachmentOwners,
   restoreTrashEntries,
   restoreWorkspaceFiles,
+  workspaceMainDirectoryOf,
+  selectAttachTargets,
+  listWorkspacesSafe,
+  readWorkspaceBaseline,
+  inspectImport,
+  importPackage,
+  projectKey,
   buildOrphanReport,
   cleanupOrphans,
   readZipEntries,
@@ -998,6 +1005,591 @@ check('a purge preview reports an unreadable recycle bin as an incomplete index'
     rmSync(trashRoot, { force: true })
     renameSync(aside, trashRoot)
   }
+})
+
+// --- 0.8.0 additions: DSH 0.4 environment-backed workspaces ------------------
+
+/**
+ * Build the smallest package the importer accepts for one session.
+ *
+ * @param {{ zipName: string, sessionId: string, workspaceIds: string[],
+ *   workspaces: Array<{ workspaceId: string, title: string, path: string }>,
+ *   cwd: string }} options fixture.
+ * @returns {{ zipPath: string, tail: Buffer }} written ZIP path and the frame
+ *   bytes that follow the session header (kept verbatim by a cwd rewrite).
+ */
+function buildImportFixture(options) {
+  const header = JSON.stringify({
+    type: 'session',
+    version: 4,
+    id: options.sessionId,
+    createdAt: 1766000000000,
+    cwd: options.cwd,
+  }) + '\n'
+  // DSH 0.4 records the followed environment in this event. The plugin must
+  // carry it as opaque bytes; only the first-frame header cwd is ever rewritten.
+  const environmentChange = JSON.stringify({
+    type: 'environment/change',
+    environmentId: 'env-source-history',
+  }) + '\n'
+  const tail = Buffer.concat([frame(environmentChange), frame(attachmentEvent([]))])
+  const log = Buffer.concat([frame(header), tail])
+  const manifest = Buffer.from(JSON.stringify({
+    format: 'dsh-sessions-library-export',
+    version: 1,
+    exportedAt: '2026-12-24T00:00:00.000Z',
+    source: { dshHome: 'C:\\source-home', appVersion: '0.4.0-alpha.1' },
+    workspaces: options.workspaces,
+    sessions: [{
+      id: options.sessionId,
+      title: 'DSH 0.4 import fixture',
+      role: 'root',
+      parentSession: null,
+      cwd: options.cwd,
+      createdAt: 1766000000000,
+      formatStatus: 'current',
+      archived: false,
+      pinned: false,
+      workspaceIds: options.workspaceIds,
+      projectDirName: '--Z-source--',
+      files: ['session.v4.jsonl.zstd'],
+    }],
+  }), 'utf8')
+  const zipPath = join(home, options.zipName)
+  writeFileSync(zipPath, buildTestZip([
+    {
+      name: 'manifest.json',
+      raw: deflateRawSync(manifest),
+      declaredSize: manifest.length,
+      data: manifest,
+    },
+    {
+      name: `sessions/${options.sessionId}/session.v4.jsonl.zstd`,
+      raw: deflateRawSync(log),
+      declaredSize: log.length,
+      data: log,
+    },
+  ]))
+  return { zipPath, tail }
+}
+
+check('DSH 0.4 workspace directories resolve through the environment table', () => {
+  const root = join(home, 'env-root')
+  const resourcesRoot = join(home, 'env-resources-root')
+  const registry = {
+    environments: {
+      mainDirectory(id) {
+        if (id === 'env-ok') return root
+        if (id === 'env-throws') throw new Error('environment has no main directory')
+        return ''
+      },
+      get(id) {
+        if (id === 'env-fallback') {
+          return {
+            resources: [
+              { kind: 'git', path: join(home, 'not-a-directory') },
+              { kind: 'dir', path: resourcesRoot },
+            ],
+          }
+        }
+        return undefined
+      },
+    },
+  }
+  assert.equal(workspaceMainDirectoryOf(registry, { defaultEnvironmentId: 'env-ok' }), root)
+  assert.equal(
+    workspaceMainDirectoryOf(registry, { path: join(home, 'legacy-root'), defaultEnvironmentId: 'env-ok' }),
+    join(home, 'legacy-root'),
+  )
+  assert.equal(workspaceMainDirectoryOf(registry, { defaultEnvironmentId: 'env-fallback' }), resourcesRoot)
+  assert.equal(workspaceMainDirectoryOf(registry, { defaultEnvironmentId: 'env-throws' }), '')
+  assert.equal(workspaceMainDirectoryOf(registry, { defaultEnvironmentId: 'env-missing' }), '')
+  assert.equal(workspaceMainDirectoryOf(undefined, { defaultEnvironmentId: 'env-ok' }), '')
+
+  const listed = listWorkspacesSafe({
+    environments: registry.environments,
+    list: () => [
+      { id: 'ws-ok', title: 'Env backed', defaultEnvironmentId: 'env-ok', sessionIds: ['s1', 's2'] },
+      { id: 'ws-missing', title: 'No env', defaultEnvironmentId: 'env-missing', sessionIds: [] },
+    ],
+  })
+  assert.deepEqual(
+    listed.map((workspace) => ({ id: workspace.id, path: workspace.path, title: workspace.title, sessionIds: workspace.sessionIds })),
+    [
+      { id: 'ws-ok', path: root, title: 'Env backed', sessionIds: ['s1', 's2'] },
+      { id: 'ws-missing', path: '', title: 'No env', sessionIds: [] },
+    ],
+  )
+})
+
+check('DSH 0.4 target selection keeps the first workspace while legacy registries keep all', () => {
+  const modern = {
+    environments: { mainDirectory: () => '' },
+    get: (id) => (id === 'gone' ? undefined : { attachSession: async () => {} }),
+  }
+  const legacy = { get: () => undefined }
+  assert.deepEqual(
+    selectAttachTargets(modern, ['w1', 'w2', 'w1', '']),
+    { targets: ['w1'], dropped: ['w2'], unavailable: [] },
+  )
+  assert.deepEqual(selectAttachTargets(modern, ['w1']), { targets: ['w1'], dropped: [], unavailable: [] })
+  assert.deepEqual(selectAttachTargets(modern, []), { targets: [], dropped: [], unavailable: [] })
+  assert.deepEqual(
+    selectAttachTargets(modern, ['gone', 'w2', 'w3']),
+    { targets: ['w2'], dropped: ['w3'], unavailable: ['gone'] },
+  )
+  assert.deepEqual(selectAttachTargets(modern, ['gone']), { targets: [], dropped: [], unavailable: ['gone'] })
+  assert.deepEqual(
+    selectAttachTargets(legacy, ['w1', 'w2']),
+    { targets: ['w1', 'w2'], dropped: [], unavailable: [] },
+  )
+  assert.deepEqual(
+    selectAttachTargets(undefined, ['w1', 'w2']),
+    { targets: ['w1', 'w2'], dropped: [], unavailable: [] },
+  )
+})
+
+check('the DSH 0.4 registry fallback resolves main directories and keeps archive/pin sets', async () => {
+  const root = join(home, 'ws-registry-v3')
+  const storageDir = join(home, 'storages')
+  const workspaceFile = join(storageDir, 'workspace.json')
+  mkdirSync(storageDir, { recursive: true })
+  let previous = null
+  try {
+    previous = readFileSync(workspaceFile)
+  } catch {
+    previous = null
+  }
+  writeFileSync(workspaceFile, JSON.stringify({
+    unit: { name: 'workspace', version: 3 },
+    global: { workspaceIds: ['ws-v3'], archivedSessionIds: ['archived-v3'], pinnedSessionIds: ['pinned-v3'] },
+    tables: { workspaces: {}, environments: {} },
+  }))
+  try {
+    const registry = {
+      environments: { mainDirectory: (id) => (id === 'env-v3' ? root : '') },
+      list: () => [
+        { id: 'ws-v3', title: 'Env workspace', defaultEnvironmentId: 'env-v3', sessionIds: ['session-v3'] },
+      ],
+    }
+    const outcome = await readWorkspaceBaseline(
+      { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) },
+      'host-test-registry-v3',
+    )
+    assert.equal(outcome.source, 'registry')
+    assert.deepEqual(outcome.baseline.items, [{
+      workspaceId: 'ws-v3',
+      path: root,
+      title: 'Env workspace',
+      sessionIds: ['session-v3'],
+    }])
+    assert.deepEqual(outcome.baseline.archivedSessionIds, ['archived-v3'])
+    assert.deepEqual(outcome.baseline.pinnedSessionIds, ['pinned-v3'])
+  } finally {
+    if (previous === null) rmSync(workspaceFile, { force: true })
+    else writeFileSync(workspaceFile, previous)
+  }
+})
+
+check('a DSH 0.4 follow baseline fills missing paths from its environments table', async () => {
+  const followRoot = join(home, 'ws-follow-env')
+  const explicitRoot = join(home, 'ws-follow-explicit')
+  const controller = {
+    async *follow() {
+      yield {
+        type: 'baseline',
+        value: {
+          items: [
+            {
+              workspaceId: 'ws-follow',
+              defaultEnvironmentId: 'env-follow',
+              title: 'Follow env',
+              sessionIds: ['session-follow'],
+            },
+            {
+              workspaceId: 'ws-explicit',
+              path: explicitRoot,
+              defaultEnvironmentId: 'env-follow',
+              title: 'Explicit path',
+              sessionIds: [],
+            },
+          ],
+          environments: [{
+            environmentId: 'env-follow',
+            resources: [
+              { kind: 'git', path: join(home, 'ignored-git-resource') },
+              { kind: 'dir', path: followRoot },
+            ],
+          }],
+          archivedSessionIds: ['archived-follow'],
+          pinnedSessionIds: ['pinned-follow'],
+        },
+      }
+    },
+  }
+  const outcome = await readWorkspaceBaseline(
+    { get: (name) => (name === 'workspaceController' ? controller : undefined) },
+    'host-test-follow-v3',
+  )
+  assert.equal(outcome.source, 'follow')
+  assert.deepEqual(outcome.baseline.items, [
+    { workspaceId: 'ws-follow', path: followRoot, title: 'Follow env', sessionIds: ['session-follow'] },
+    { workspaceId: 'ws-explicit', path: explicitRoot, title: 'Explicit path', sessionIds: [] },
+  ])
+  assert.deepEqual(outcome.baseline.archivedSessionIds, ['archived-follow'])
+  assert.deepEqual(outcome.baseline.pinnedSessionIds, ['pinned-follow'])
+})
+
+check('workspace restore writes into the DSH 0.4 environment main directory', () => {
+  const root = join(home, 'ws-restore-v3')
+  mkdirSync(root, { recursive: true })
+  const registry = {
+    environments: { mainDirectory: (id) => (id === 'env-restore' ? root : '') },
+    get: (id) => (id === 'ws-restore'
+      ? { id: 'ws-restore', title: 'Restore env', defaultEnvironmentId: 'env-restore', sessionIds: [] }
+      : undefined),
+  }
+  const outcome = restoreWorkspaceFiles(
+    new Map([['src', [{ segments: ['notes', 'v3.txt'], data: Buffer.from('from v3') }]]]),
+    { src: 'ws-restore' },
+    registry,
+    { mode: 'overwrite' },
+  )
+  assert.equal(outcome.failed, 0)
+  assert.equal(outcome.restored, 1)
+  assert.equal(outcome.workspaces[0].status, 'restored')
+  assert.equal(readFileSync(join(root, 'notes', 'v3.txt'), 'utf8'), 'from v3')
+})
+
+check('import inspection maps a package workspace to a DSH 0.4 environment directory', async () => {
+  const root = join(home, 'ws-inspect-v3')
+  mkdirSync(root, { recursive: true })
+  const registry = {
+    environments: { mainDirectory: (id) => (id === 'env-shared' ? root : '') },
+    list: () => [
+      { id: 'ws-first', title: 'First at root', defaultEnvironmentId: 'env-shared', sessionIds: [] },
+      { id: 'ws-second', title: 'Second at root', defaultEnvironmentId: 'env-shared', sessionIds: [] },
+    ],
+  }
+  const { zipPath } = buildImportFixture({
+    zipName: 'ws-inspect-v3.zip',
+    sessionId: 'host-test-v3-inspect',
+    workspaceIds: ['source-ws'],
+    workspaces: [{ workspaceId: 'source-ws', title: 'Source', path: root }],
+    cwd: 'Z:\\source-project',
+  })
+  const report = await inspectImport(
+    { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) },
+    zipPath,
+  )
+  assert.deepEqual(report.localWorkspaces, [
+    { workspaceId: 'ws-first', path: root, title: 'First at root' },
+    { workspaceId: 'ws-second', path: root, title: 'Second at root' },
+  ])
+  assert.equal(report.workspaces[0].suggestedTargetId, 'ws-first')
+  assert.equal(report.counts.importable, 1)
+})
+
+check('importing into DSH 0.4 rewrites cwd to the env directory and attaches only the first target', async () => {
+  const rootA = join(home, 'ws-import-v3-a')
+  const rootB = join(home, 'ws-import-v3-b')
+  mkdirSync(rootA, { recursive: true })
+  mkdirSync(rootB, { recursive: true })
+  const envDirs = new Map([['env-a', rootA], ['env-b', rootB]])
+  const workspaces = []
+  const owners = new Map()
+  const attachCalls = []
+  const addWorkspace = (id, envId, title) => {
+    const workspace = {
+      id,
+      title,
+      defaultEnvironmentId: envId,
+      sessionIds: [],
+      attachSession: async (sessionId) => {
+        const owner = owners.get(sessionId)
+        if (owner !== undefined && owner !== id) {
+          throw new Error(`WorkspaceSessionOwnedError: ${sessionId} is already owned by ${owner}`)
+        }
+        owners.set(sessionId, id)
+        if (!workspace.sessionIds.includes(sessionId)) workspace.sessionIds.push(sessionId)
+        attachCalls.push(`${id}:${sessionId}`)
+      },
+      detachSession: async (sessionId) => {
+        if (owners.get(sessionId) === id) owners.delete(sessionId)
+      },
+    }
+    workspaces.push(workspace)
+  }
+  addWorkspace('ws-import-a', 'env-a', 'Import A')
+  addWorkspace('ws-import-b', 'env-b', 'Import B')
+  const registry = {
+    environments: { mainDirectory: (id) => envDirs.get(id) ?? '' },
+    list: () => workspaces,
+    get: (id) => workspaces.find((workspace) => workspace.id === id),
+    unarchiveSession: async () => {},
+    pinSession: async () => {},
+  }
+  const sessionId = 'host-test-v3-import-single'
+  const { zipPath, tail } = buildImportFixture({
+    zipName: 'ws-import-v3.zip',
+    sessionId,
+    workspaceIds: ['source-a', 'source-b'],
+    workspaces: [
+      { workspaceId: 'source-a', title: 'Source A', path: 'Z:\\source-a' },
+      { workspaceId: 'source-b', title: 'Source B', path: 'Z:\\source-b' },
+    ],
+    cwd: 'Z:\\source-a',
+  })
+  const outcome = await importPackage(
+    { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) },
+    zipPath,
+    { 'source-a': 'ws-import-a', 'source-b': 'ws-import-b' },
+  )
+  assert.equal(outcome.imported, 1)
+  assert.equal(outcome.failed, 0)
+  assert.equal(outcome.results.length, 1)
+  const row = outcome.results[0]
+  assert.equal(row.status, 'imported')
+  assert.deepEqual(row.workspaceIds, ['ws-import-a'])
+  assert.equal(row.cwd, rootA)
+  assert.equal(row.rewritten, true)
+  assert.match(row.warning, /一个会话只能归属一个工作区/)
+  assert.match(row.warning, /已归入 ws-import-a/)
+  assert.match(row.warning, /ws-import-b/)
+  assert.doesNotMatch(row.warning, /未能归入/)
+  assert.deepEqual(attachCalls, [`ws-import-a:${sessionId}`])
+  assert.equal(owners.get(sessionId), 'ws-import-a')
+  assert.equal(existsSync(join(sessionsRoot, projectKey(rootB), sessionId)), false)
+  const storedLog = join(sessionsRoot, projectKey(rootA), sessionId, 'session.v4.jsonl.zstd')
+  assert.ok(existsSync(storedLog), 'the imported log must live under the env directory project key')
+  const storedBytes = readFileSync(storedLog)
+  assert.ok(
+    storedBytes.subarray(storedBytes.length - tail.length).equals(tail),
+    'environment/change and other non-header frames must survive the cwd rewrite byte-for-byte',
+  )
+  const decoded = decodeSessionLog(storedBytes)
+  assert.equal(decoded.complete, true)
+  const lines = decoded.text.split(/\r?\n/).filter((line) => line.trim() !== '').map((line) => JSON.parse(line))
+  const header = lines[0]
+  assert.equal(header.id, sessionId)
+  assert.equal(header.cwd, rootA)
+  assert.equal(lines.some((line) => line.type === 'environment/change' && line.environmentId === 'env-source-history'), true)
+})
+
+check('a DSH 0.4 archived copy is adopted with the single-owner warning', async () => {
+  const rootA = join(home, 'ws-adopt-v3-a')
+  const rootB = join(home, 'ws-adopt-v3-b')
+  mkdirSync(rootA, { recursive: true })
+  mkdirSync(rootB, { recursive: true })
+  const envDirs = new Map([['env-adopt-a', rootA], ['env-adopt-b', rootB]])
+  const workspaces = []
+  const owners = new Map()
+  const attachCalls = []
+  const addWorkspace = (id, envId, title) => {
+    const workspace = {
+      id,
+      title,
+      defaultEnvironmentId: envId,
+      sessionIds: [],
+      attachSession: async (sessionId) => {
+        const owner = owners.get(sessionId)
+        if (owner !== undefined && owner !== id) {
+          throw new Error(`WorkspaceSessionOwnedError: ${sessionId} is already owned by ${owner}`)
+        }
+        owners.set(sessionId, id)
+        if (!workspace.sessionIds.includes(sessionId)) workspace.sessionIds.push(sessionId)
+        attachCalls.push(`${id}:${sessionId}`)
+      },
+      detachSession: async (sessionId) => {
+        if (owners.get(sessionId) === id) owners.delete(sessionId)
+      },
+    }
+    workspaces.push(workspace)
+  }
+  addWorkspace('ws-adopt-a', 'env-adopt-a', 'Adopt A')
+  addWorkspace('ws-adopt-b', 'env-adopt-b', 'Adopt B')
+  const registry = {
+    environments: { mainDirectory: (id) => envDirs.get(id) ?? '' },
+    list: () => workspaces,
+    get: (id) => workspaces.find((workspace) => workspace.id === id),
+    unarchiveSession: async () => {},
+    pinSession: async () => {},
+  }
+  const sessionId = 'host-test-v3-adopt'
+  const localDir = makeSession(sessionId, logFrames(sessionId, []))
+  const controller = {
+    async *follow() {
+      yield {
+        type: 'baseline',
+        value: {
+          items: workspaces.map((workspace) => ({
+            workspaceId: workspace.id,
+            path: envDirs.get(workspace.defaultEnvironmentId),
+            title: workspace.title,
+            sessionIds: [],
+          })),
+          environments: [],
+          archivedSessionIds: [sessionId],
+          pinnedSessionIds: [],
+        },
+      }
+    },
+  }
+  const ctx = {
+    get: (name) => {
+      if (name === 'workspaceRegistry') return registry
+      if (name === 'workspaceController') return controller
+      return undefined
+    },
+  }
+  const { zipPath } = buildImportFixture({
+    zipName: 'ws-adopt-v3.zip',
+    sessionId,
+    workspaceIds: ['source-a', 'source-b'],
+    workspaces: [
+      { workspaceId: 'source-a', title: 'Source A', path: 'Z:\\source-a' },
+      { workspaceId: 'source-b', title: 'Source B', path: 'Z:\\source-b' },
+    ],
+    cwd: 'Z:\\source-a',
+  })
+  const outcome = await importPackage(
+    ctx,
+    zipPath,
+    { 'source-a': 'ws-adopt-a', 'source-b': 'ws-adopt-b' },
+  )
+  assert.equal(outcome.adopted, 1)
+  assert.equal(outcome.imported, 0)
+  assert.equal(outcome.failed, 0)
+  const row = outcome.results[0]
+  assert.equal(row.status, 'adopted')
+  assert.deepEqual(row.workspaceIds, ['ws-adopt-a'])
+  assert.match(row.warning, /一个会话只能归属一个工作区/)
+  assert.match(row.warning, /已归入 ws-adopt-a/)
+  assert.match(row.warning, /ws-adopt-b/)
+  assert.doesNotMatch(row.warning, /未能归入/)
+  assert.deepEqual(attachCalls, [`ws-adopt-a:${sessionId}`])
+  assert.equal(existsSync(localDir), false, 'the adopted copy must move out of its old project directory')
+  const movedLog = join(sessionsRoot, projectKey(rootA), sessionId, 'session.v4.jsonl.zstd')
+  assert.ok(existsSync(movedLog))
+  const decoded = decodeSessionLog(readFileSync(movedLog))
+  assert.equal(decoded.complete, true)
+  const header = JSON.parse(decoded.text.split(/\r?\n/).find((line) => line.trim() !== ''))
+  assert.equal(header.cwd, rootA)
+})
+
+check('DSH 0.4 import skips a deleted first target and attaches the next available workspace', async () => {
+  const root = join(home, 'ws-import-v3-fallback')
+  mkdirSync(root, { recursive: true })
+  const attachCalls = []
+  const workspace = {
+    id: 'ws-fallback-b',
+    title: 'Fallback B',
+    defaultEnvironmentId: 'env-fallback-b',
+    sessionIds: [],
+    attachSession: async (sessionId) => {
+      if (!workspace.sessionIds.includes(sessionId)) workspace.sessionIds.push(sessionId)
+      attachCalls.push(`ws-fallback-b:${sessionId}`)
+    },
+  }
+  const registry = {
+    environments: { mainDirectory: (id) => (id === 'env-fallback-b' ? root : '') },
+    list: () => [workspace],
+    get: (id) => (id === 'ws-fallback-b' ? workspace : undefined),
+    pinSession: async () => {},
+  }
+  const sessionId = 'host-test-v3-import-fallback'
+  const { zipPath } = buildImportFixture({
+    zipName: 'ws-import-v3-fallback.zip',
+    sessionId,
+    workspaceIds: ['source-a', 'source-b'],
+    workspaces: [
+      { workspaceId: 'source-a', title: 'Source A', path: 'Z:\\source-a' },
+      { workspaceId: 'source-b', title: 'Source B', path: 'Z:\\source-b' },
+    ],
+    cwd: 'Z:\\source-a',
+  })
+  const outcome = await importPackage(
+    { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) },
+    zipPath,
+    { 'source-a': 'ws-gone', 'source-b': 'ws-fallback-b' },
+  )
+  assert.equal(outcome.imported, 1)
+  assert.equal(outcome.failed, 0)
+  const row = outcome.results[0]
+  assert.equal(row.status, 'imported')
+  assert.deepEqual(row.workspaceIds, ['ws-fallback-b'])
+  assert.equal(row.cwd, root)
+  assert.equal(row.rewritten, true)
+  assert.match(row.warning, /目标工作区不可用/)
+  assert.match(row.warning, /ws-gone/)
+  assert.doesNotMatch(row.warning, /只能归属一个工作区/)
+  assert.doesNotMatch(row.warning, /未能归入/)
+  assert.deepEqual(attachCalls, [`ws-fallback-b:${sessionId}`])
+  const storedLog = join(sessionsRoot, projectKey(root), sessionId, 'session.v4.jsonl.zstd')
+  assert.ok(existsSync(storedLog))
+  const decoded = decodeSessionLog(readFileSync(storedLog))
+  const header = JSON.parse(decoded.text.split(/\r?\n/).find((line) => line.trim() !== ''))
+  assert.equal(header.cwd, root)
+})
+
+check('DSH 0.4 trash restore reports ignored and unavailable targets after attaching one', async () => {
+  const rootA = join(home, 'ws-trash-v3-a')
+  const rootB = join(home, 'ws-trash-v3-b')
+  mkdirSync(rootA, { recursive: true })
+  mkdirSync(rootB, { recursive: true })
+  const envDirs = new Map([['env-trash-a', rootA], ['env-trash-b', rootB]])
+  const workspaces = []
+  const attachCalls = []
+  const addWorkspace = (id, envId, title) => {
+    const workspace = {
+      id,
+      title,
+      defaultEnvironmentId: envId,
+      sessionIds: [],
+      attachSession: async (sessionId) => {
+        if (!workspace.sessionIds.includes(sessionId)) workspace.sessionIds.push(sessionId)
+        attachCalls.push(`${id}:${sessionId}`)
+      },
+    }
+    workspaces.push(workspace)
+  }
+  addWorkspace('ws-trash-a', 'env-trash-a', 'Trash A')
+  addWorkspace('ws-trash-b', 'env-trash-b', 'Trash B')
+  const registry = {
+    environments: { mainDirectory: (id) => envDirs.get(id) ?? '' },
+    list: () => workspaces,
+    get: (id) => workspaces.find((workspace) => workspace.id === id),
+  }
+  const id = 'host-test-v3-trash-restore'
+  const entryName = '1766000099000-v3-restore'
+  const entryDir = join(trashRoot, entryName)
+  mkdirSync(join(entryDir, 'session'), { recursive: true })
+  writeFileSync(join(entryDir, 'session', 'session.v4.jsonl.zstd'), logFrames(id, []))
+  writeFileSync(join(entryDir, 'manifest.json'), JSON.stringify({
+    id,
+    title: 'V3 restore',
+    role: 'root',
+    projectDirName: '--C-tmp-project--',
+    workspaceIds: ['ws-trash-a', 'ws-trash-b', 'ws-trash-missing'],
+    pinned: false,
+    archived: false,
+  }))
+  const results = await restoreTrashEntries(
+    { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) },
+    [entryName],
+    undefined,
+    {},
+  )
+  assert.equal(results[0].status, 'restored')
+  assert.deepEqual(results[0].workspaceIds, ['ws-trash-a'])
+  assert.match(results[0].warning, /一个会话只能归属一个工作区/)
+  assert.match(results[0].warning, /已归入 ws-trash-a/)
+  assert.match(results[0].warning, /ws-trash-b/)
+  assert.match(results[0].warning, /ws-trash-missing/)
+  assert.match(results[0].warning, /目标工作区不可用/)
+  assert.doesNotMatch(results[0].warning, /未能归入/)
+  assert.deepEqual(attachCalls, [`ws-trash-a:${id}`])
+  assert.ok(existsSync(join(sessionsRoot, '--C-tmp-project--', id, 'session.v4.jsonl.zstd')))
 })
 
 // --- summary ----------------------------------------------------------------

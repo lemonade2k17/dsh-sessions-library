@@ -452,16 +452,144 @@ function jsonResponse(value, status = 200) {
 }
 
 /**
+ * Resolve a workspace's main directory across DSH API generations.
+ *
+ * DSH 0.4 removed `Workspace.path`: the directory now lives in the workspace's
+ * default environment and is read through `registry.environments`. The follow
+ * baseline's WorkspaceView still carries `path`, and DSH 0.3 registries only
+ * expose `workspace.path`, so both shapes are accepted here.
+ *
+ * @param {object | undefined} registry workspace registry service.
+ * @param {any} workspace workspace entity, WorkspaceView or normalized item.
+ * @returns {string} the main directory, or '' when it cannot be resolved.
+ */
+function workspaceMainDirectoryOf(registry, workspace) {
+  if (!workspace || typeof workspace !== 'object') return ''
+  if (typeof workspace.path === 'string' && workspace.path !== '') return workspace.path
+  const environments = registry && typeof registry === 'object' ? registry.environments : undefined
+  const environmentId = typeof workspace.defaultEnvironmentId === 'string' ? workspace.defaultEnvironmentId : ''
+  if (environments && environmentId !== '') {
+    try {
+      if (typeof environments.mainDirectory === 'function') {
+        const directory = environments.mainDirectory(environmentId)
+        if (typeof directory === 'string' && directory !== '') return directory
+      }
+    } catch {
+      // Unknown environments have no directory; fall through to a resources read.
+    }
+    try {
+      if (typeof environments.get === 'function') {
+        const environment = environments.get(environmentId)
+        const resources = environment && Array.isArray(environment.resources) ? environment.resources : []
+        for (const resource of resources) {
+          if (resource && resource.kind === 'dir' && typeof resource.path === 'string' && resource.path !== '') {
+            return resource.path
+          }
+        }
+      }
+    } catch {
+      // Unreadable environments are reported as "no directory", like a missing path.
+    }
+  }
+  return ''
+}
+
+/**
+ * Whether this workspace registry uses DSH 0.4's environment-backed,
+ * exclusive session ownership (one workspace per session).
+ *
+ * @param {object | undefined} registry workspace registry service.
+ * @returns {boolean} true for DSH 0.4+ registries.
+ */
+function workspaceOwnershipIsExclusive(registry) {
+  return Boolean(registry && registry.environments && typeof registry.environments.mainDirectory === 'function')
+}
+
+/**
+ * Choose the workspace targets to attach for one session.
+ *
+ * DSH 0.4 rejects attaching a session to a second workspace
+ * (`WorkspaceSessionOwnedError`), so only the first *available* mapped target
+ * is used there. Unavailable targets (deleted workspace, no attach method) are
+ * skipped rather than letting them shadow a later live target. Older
+ * registries keep the multi-target behaviour they always had, including
+ * trying every mapped id exactly as before.
+ *
+ * @param {object | undefined} registry workspace registry service.
+ * @param {string[]} targetWorkspaceIds mapped target ids in preference order.
+ * @returns {{ targets: string[], dropped: string[], unavailable: string[] }} ids to attach,
+ *   other live ids ignored because of exclusive ownership, and unavailable ids.
+ */
+function selectAttachTargets(registry, targetWorkspaceIds) {
+  const requested = Array.isArray(targetWorkspaceIds)
+    ? [...new Set(targetWorkspaceIds.map((value) => String(value)).filter((value) => value !== ''))]
+    : []
+  if (!workspaceOwnershipIsExclusive(registry)) return { targets: requested, dropped: [], unavailable: [] }
+  const available = []
+  const unavailable = []
+  for (const workspaceId of requested) {
+    let workspace
+    try {
+      workspace = typeof registry.get === 'function' ? registry.get(workspaceId) : undefined
+    } catch {
+      workspace = undefined
+    }
+    if (workspace && typeof workspace.attachSession === 'function') available.push(workspaceId)
+    else unavailable.push(workspaceId)
+  }
+  if (available.length === 0) return { targets: [], dropped: [], unavailable }
+  const chosen = available[0]
+  return {
+    targets: [chosen],
+    dropped: available.slice(1),
+    unavailable,
+  }
+}
+
+/**
+ * Turn a target selection into user-facing warnings.
+ *
+ * @param {{ targets?: string[], dropped?: string[], unavailable?: string[] }} selection selection result.
+ * @returns {string[]} warning sentences to merge into a result row.
+ */
+function targetSelectionWarnings(selection) {
+  if (!selection || typeof selection !== 'object') return []
+  const targets = Array.isArray(selection.targets) ? selection.targets : []
+  const dropped = Array.isArray(selection.dropped) ? selection.dropped : []
+  const unavailable = Array.isArray(selection.unavailable) ? selection.unavailable : []
+  const warnings = []
+  if (dropped.length > 0) {
+    const chosen = targets.length > 0 ? `已归入 ${targets[0]}，` : ''
+    warnings.push(`当前 DSH 一个会话只能归属一个工作区，${chosen}忽略其余目标：${dropped.join('、')}`)
+  }
+  if (unavailable.length > 0) {
+    warnings.push(`目标工作区不可用，未尝试挂载：${unavailable.join('、')}`)
+  }
+  return warnings
+}
+
+/**
  * Normalize one WorkspaceView coming from the follow baseline.
  *
+ * DSH 0.4 still puts the main directory in WorkspaceView.path, but if a
+ * future view drops the field the baseline's environments table can supply
+ * it; the map is built once in normalizeBaseline.
+ *
  * @param {any} view baseline item.
+ * @param {Map<string, string>} [environmentDirectories] environment id to main directory.
  * @returns {{ workspaceId: string, path: string, title: string, sessionIds: string[] }} normalized view.
  */
-function normalizeWorkspaceView(view) {
+function normalizeWorkspaceView(view, environmentDirectories) {
   const item = view && typeof view === 'object' ? view : {}
+  let path = typeof item.path === 'string' ? item.path : ''
+  if (path === '' && environmentDirectories instanceof Map
+    && typeof item.defaultEnvironmentId === 'string') {
+    const directory = environmentDirectories.get(item.defaultEnvironmentId)
+    if (typeof directory === 'string') path = directory
+  }
   return {
     workspaceId: String(item.workspaceId ?? ''),
-    path: typeof item.path === 'string' ? item.path : '',
+    path,
     title: typeof item.title === 'string' ? item.title : '',
     sessionIds: Array.isArray(item.sessionIds) ? item.sessionIds.map(String) : [],
   }
@@ -475,7 +603,21 @@ function normalizeWorkspaceView(view) {
  */
 function normalizeBaseline(value) {
   const source = value && typeof value === 'object' ? value : {}
-  const items = Array.isArray(source.items) ? source.items.map(normalizeWorkspaceView) : []
+  const environmentDirectories = new Map()
+  if (Array.isArray(source.environments)) {
+    for (const environment of source.environments) {
+      if (!environment || typeof environment !== 'object') continue
+      const environmentId = typeof environment.environmentId === 'string' ? environment.environmentId : ''
+      if (environmentId === '' || environmentDirectories.has(environmentId)) continue
+      const resources = Array.isArray(environment.resources) ? environment.resources : []
+      const main = resources.find((resource) => resource && resource.kind === 'dir'
+        && typeof resource.path === 'string' && resource.path !== '')
+      if (main) environmentDirectories.set(environmentId, main.path)
+    }
+  }
+  const items = Array.isArray(source.items)
+    ? source.items.map((view) => normalizeWorkspaceView(view, environmentDirectories))
+    : []
   const archived = Array.isArray(source.archivedSessionIds) ? source.archivedSessionIds.map(String) : []
   const pinned = Array.isArray(source.pinnedSessionIds) ? source.pinnedSessionIds.map(String) : []
   return { items, archivedSessionIds: archived, pinnedSessionIds: pinned }
@@ -558,7 +700,10 @@ async function readWorkspaceBaseline(ctx, requestId) {
 
   const registry = ctx.get('workspaceRegistry')
   if (registry && typeof registry.list === 'function') {
-    const items = registry.list().map((workspace) => ({
+    // listWorkspacesSafe resolves DSH 0.4's environment-backed main directory
+    // (and falls back to the legacy workspace.path), so the snapshot keeps its
+    // path field without treating a missing Workspace.path as "no workspace".
+    const items = listWorkspacesSafe(registry).map((workspace) => ({
       workspaceId: String(workspace.id),
       path: workspace.path,
       title: workspace.title,
@@ -1822,7 +1967,7 @@ function restoreWorkspaceFiles(byWorkspace, mapping, registry, selection = {}) {
     const workspace = typeof targetWorkspaceId === 'string' && registry && typeof registry.get === 'function'
       ? registry.get(targetWorkspaceId)
       : undefined
-    const targetRoot = workspace && typeof workspace.path === 'string' ? workspace.path : ''
+    const targetRoot = workspaceMainDirectoryOf(registry, workspace)
     if (targetRoot === '') {
       counters.workspaces.push({
         workspaceId: String(sourceWorkspaceId),
@@ -3170,18 +3315,19 @@ async function inspectImport(ctx, rawPath) {
   const { bySession, attachments, byWorkspace, unknown } = indexPackageEntries(entries)
 
   const registry = ctx.get('workspaceRegistry')
-  const localWorkspaces = registry && typeof registry.list === 'function'
-    ? registry.list().map((workspace) => ({
-        workspaceId: String(workspace.id),
-        path: typeof workspace.path === 'string' ? workspace.path : '',
-        title: typeof workspace.title === 'string' ? workspace.title : '',
-      }))
-    : []
-  const localByPath = new Map(
-    localWorkspaces
-      .filter((workspace) => workspace.path !== '')
-      .map((workspace) => [workspace.path.toLowerCase(), workspace.workspaceId]),
-  )
+  const localWorkspaces = listWorkspacesSafe(registry).map((workspace) => ({
+    workspaceId: String(workspace.id),
+    path: workspace.path,
+    title: workspace.title,
+  }))
+  // DSH 0.4 allows several workspaces to share one main directory. Match the
+  // registry order (resolveByPath returns the first one), not the last entry.
+  const localByPath = new Map()
+  for (const workspace of localWorkspaces) {
+    if (workspace.path === '') continue
+    const key = workspace.path.toLowerCase()
+    if (!localByPath.has(key)) localByPath.set(key, workspace.workspaceId)
+  }
   const pending = readPendingTrash()
   // Archived sessions hide from both the Native sidebar and the library's
   // default view, so a local duplicate in that state is adoptable instead of a
@@ -3331,6 +3477,8 @@ async function adoptLocalSession(options) {
   const { ctx, id, title, role, localDir, targetWorkspaceIds, targetCwd, registry, attachDeadline } = options
   const localCwd = readSessionHeaderCwd(localDir)
   const warnings = []
+  const targetSelection = selectAttachTargets(registry, targetWorkspaceIds)
+  warnings.push(...targetSelectionWarnings(targetSelection))
   let moved = false
   let rewritten = false
   const attached = []
@@ -3388,7 +3536,7 @@ async function adoptLocalSession(options) {
         // The copy was just moved and rewritten, so the store listing lags the
         // same way it does after an import: wait before recording membership.
         await waitForSessionVisibility(ctx, id, 3000, attachDeadline ?? Infinity)
-        for (const workspaceId of targetWorkspaceIds) {
+        for (const workspaceId of targetSelection.targets) {
           const outcome = await attachWorkspaceSession(ctx, registry, workspaceId, id, attachDeadline ?? Infinity)
           if (outcome.ok) attached.push(workspaceId)
           // Membership is best effort here, but never silent: the result
@@ -3466,17 +3614,8 @@ async function importPackage(ctx, rawPath, rawMapping, options = {}) {
   const registry = ctx.get('workspaceRegistry')
   const pending = readPendingTrash()
   const workspacePathById = new Map()
-  if (registry && typeof registry.list === 'function') {
-    try {
-      for (const workspace of registry.list()) {
-        workspacePathById.set(
-          String(workspace.id),
-          typeof workspace.path === 'string' ? workspace.path : '',
-        )
-      }
-    } catch {
-      // Unknown paths only cost the cwd rewrite and workspace membership.
-    }
+  for (const workspace of listWorkspacesSafe(registry)) {
+    workspacePathById.set(String(workspace.id), workspace.path)
   }
   const results = []
   let imported = 0
@@ -3507,14 +3646,17 @@ async function importPackage(ctx, rawPath, rawMapping, options = {}) {
       results.push({ id, title, status: 'failed', reason: '包内缺少该会话的文件' })
       continue
     }
-    const targetWorkspaceIds = [...new Set(
+    const requestedWorkspaceIds = [...new Set(
       (Array.isArray(session.workspaceIds) ? session.workspaceIds : [])
         .map((sourceId) => mapping[String(sourceId)])
         .filter((targetId) => typeof targetId === 'string' && targetId !== ''),
     )]
+    const targetSelection = selectAttachTargets(registry, requestedWorkspaceIds)
+    const targetWorkspaceIds = targetSelection.targets
     // A mapped workspace also decides where the log lives and which cwd the
-    // header records: the registry only attaches sessions whose cwd equals the
-    // workspace directory, so a cross-directory mapping rewrites the header.
+    // header records. DSH 0.4 no longer requires cwd equality for membership,
+    // but the mapped directory is still where the conversation should start
+    // and where restored workspace files were written.
     let targetCwd = typeof session.cwd === 'string' && session.cwd !== '' ? session.cwd : null
     let mappedCwd = null
     let rewrite = false
@@ -3547,7 +3689,9 @@ async function importPackage(ctx, rawPath, rawMapping, options = {}) {
           title,
           role,
           localDir,
-          targetWorkspaceIds,
+          // Pass the raw mapped ids: adoptLocalSession selects the target itself and
+          // reports every ignored/unavailable id in the row warning.
+          targetWorkspaceIds: requestedWorkspaceIds,
           // Only a mapped workspace re-homes the local copy: the package's own
           // recorded cwd belongs to the source machine and may not exist here.
           targetCwd: mappedCwd,
@@ -3626,6 +3770,10 @@ async function importPackage(ctx, rawPath, rawMapping, options = {}) {
       titleCache.delete(id)
       appendOperation({ action: 'import', sessionId: id, title, role })
       imported += 1
+      const warningParts = [...targetSelectionWarnings(targetSelection)]
+      if (attachOutcome.errors.length > 0) {
+        warningParts.push(`未能归入目标工作区：${attachOutcome.errors.join('；')}`)
+      }
       results.push({
         id,
         title,
@@ -3636,9 +3784,7 @@ async function importPackage(ctx, rawPath, rawMapping, options = {}) {
         rewritten: rewrite,
         cwd: targetCwd,
         // Surfaced to the Client so a membership failure is never silent.
-        warning: attachOutcome.errors.length > 0
-          ? `未能归入目标工作区：${attachOutcome.errors.join('；')}`
-          : undefined,
+        warning: warningParts.length > 0 ? warningParts.join('；') : undefined,
       })
     } catch (error) {
       failed += 1
@@ -3939,13 +4085,23 @@ async function detachFromWorkspaces(registry, sessionId) {
  * Read the workspace registry as a plain array, swallowing service errors.
  *
  * @param {object | undefined} registry workspace registry service.
- * @returns {Array<object>} listed workspaces with `{ id, title, path, sessionIds }`.
+ * @returns {Array<object>} listed workspaces with `{ id, title, path, sessionIds }`;
+ *   `path` is resolved from DSH 0.4's default environment when the registry
+ *   no longer exposes `Workspace.path`.
  */
 function listWorkspacesSafe(registry) {
   if (!registry || typeof registry.list !== 'function') return []
   try {
-    const workspaces = registry.list()
-    return Array.isArray(workspaces) ? workspaces : []
+    const listed = registry.list()
+    if (!Array.isArray(listed)) return []
+    return listed
+      .filter((workspace) => workspace && typeof workspace === 'object')
+      .map((workspace) => ({
+        id: String(workspace.id),
+        title: typeof workspace.title === 'string' ? workspace.title : '',
+        path: workspaceMainDirectoryOf(registry, workspace),
+        sessionIds: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.map(String) : [],
+      }))
   } catch {
     return []
   }
@@ -4786,9 +4942,11 @@ async function restoreTrashEntries(ctx, rawNames, signal, options = {}) {
       // membership silently and leave the restored session ungrouped.
       const restoredWorkspaces = []
       const attachErrors = []
-      const targetWorkspaceIds = Array.isArray(manifest.workspaceIds)
+      const requestedWorkspaceIds = Array.isArray(manifest.workspaceIds)
         ? manifest.workspaceIds.map(String).filter((id) => id !== '')
         : []
+      const targetSelection = selectAttachTargets(registry, requestedWorkspaceIds)
+      const targetWorkspaceIds = targetSelection.targets
       if (targetWorkspaceIds.length > 0) {
         await waitForSessionVisibility(ctx, manifest.id, 3000, attachDeadline)
         for (const workspaceId of targetWorkspaceIds) {
@@ -4822,6 +4980,8 @@ async function restoreTrashEntries(ctx, rawNames, signal, options = {}) {
         title: typeof manifest.title === 'string' ? manifest.title : null,
         role: typeof manifest.role === 'string' ? manifest.role : 'root',
       })
+      const restoreWarnings = [...targetSelectionWarnings(targetSelection)]
+      if (attachErrors.length > 0) restoreWarnings.push(`未能归入工作区：${attachErrors.join('；')}`)
       results.push({
         entryName: rawName,
         sessionId: manifest.id,
@@ -4829,9 +4989,7 @@ async function restoreTrashEntries(ctx, rawNames, signal, options = {}) {
         workspaceIds: restoredWorkspaces,
         // Surfaced so the bin can tell the user a restore that landed on disk
         // but could not be re-grouped instead of claiming a clean success.
-        warning: attachErrors.length > 0
-          ? `未能归入工作区：${attachErrors.join('；')}`
-          : undefined,
+        warning: restoreWarnings.length > 0 ? restoreWarnings.join('；') : undefined,
       })
     } catch (error) {
       trace('restore', 'end', `throw entry=${rawName} ${describeError(error)}`)
@@ -6862,6 +7020,15 @@ export const __test = process.env.DSH_SESSIONS_LIBRARY_TEST === '1'
       sweepPhantomTrashEntries,
       restoreTrashEntries,
       restoreWorkspaceFiles,
+      workspaceMainDirectoryOf,
+      workspaceOwnershipIsExclusive,
+      selectAttachTargets,
+      listWorkspacesSafe,
+      normalizeBaseline,
+      readWorkspaceBaseline,
+      inspectImport,
+      importPackage,
+      projectKey,
       buildOrphanReport,
       cleanupOrphans,
       readZipEntries,
